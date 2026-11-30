@@ -122,6 +122,41 @@ def shard_queries(queries: List[Dict[str, Any]], n_shards: int,
     return queries[shard_index::n_shards]
 
 
+def pick_warmup_queries(queries: List[Dict[str, Any]],
+                        items_by_dataset: Dict[str, List[Dict[str, Any]]],
+                        count: int) -> List[Dict[str, Any]]:
+    """选预热题：与正式清单同数据集，但 record_index 不与任何正式题重叠。
+
+    避免 server 端 prefix cache 把 warmup 前缀命中带进正式请求
+    （重启后 warmup 先算过的前缀，正式首题同 prompt 会记 cache_hit）。
+    按数据集出现顺序轮转取 spare 样本；无可用样本时提前停止。
+    """
+    used = {(q["dataset_id"], q["record_index"]) for q in queries}
+    order = list(dict.fromkeys(q["dataset_id"] for q in queries))
+    warm: List[Dict[str, Any]] = []
+    while len(warm) < count:
+        progressed = False
+        for ds in order:
+            if len(warm) >= count:
+                break
+            for idx, item in enumerate(items_by_dataset.get(ds, [])):
+                if (ds, idx) in used:
+                    continue
+                prompt = item.get("prompt")
+                if not prompt:
+                    continue
+                warm.append({"dataset_id": ds, "record_index": idx,
+                             "prompt": str(prompt),
+                             "ground_truth": item.get("answer"),
+                             "origin_query": item.get("origin_query", "")})
+                used.add((ds, idx))
+                progressed = True
+                break
+        if not progressed:
+            break
+    return warm
+
+
 def load_manifest(path: str) -> List[Dict[str, Any]]:
     """读取抽样清单 JSONL（每行 {"dataset_id", "record_index"}）。"""
     if not path or not os.path.exists(path):
@@ -483,7 +518,8 @@ def run_one(client: OpenAICompatClient, query: Dict[str, Any], evaluator: Any,
 
 def run_stage(concurrency: int, queries: List[Dict[str, Any]], client: OpenAICompatClient,
               evaluators: Dict[str, Any], args: argparse.Namespace,
-              workload_counters_path: Optional[str] = None
+              workload_counters_path: Optional[str] = None,
+              warmup_queries: Optional[List[Dict[str, Any]]] = None
               ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """一个并发档位：warmup + 对全部 query 并发请求判分。"""
     modes: List[str] = []
@@ -492,9 +528,10 @@ def run_stage(concurrency: int, queries: List[Dict[str, Any]], client: OpenAICom
     if args.mode in ("stream", "both"):
         modes.append("stream")
 
-    # 预热：首 min(concurrency, len) 题各跑一遍（不判分统计）
-    if queries and args.warmup > 0:
-        warm_q = queries[: min(concurrency, len(queries))]
+    # 预热：用清单外样本各跑一遍（不判分统计、不与正式题重叠，
+    # 避免 warmup 前缀被 server 端 prefix cache 命中污染正式请求）
+    if queries and args.warmup > 0 and warmup_queries:
+        warm_q = warmup_queries[: min(concurrency, len(warmup_queries))]
         warm_tasks = [(q, m) for _ in range(args.warmup) for q in warm_q for m in modes]
         with ThreadPoolExecutor(max_workers=concurrency) as ex:
             list(ex.map(lambda it: run_one(client, it[0], evaluators[it[0]["dataset_id"]],
@@ -662,7 +699,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--repeat", type=int, default=1, help="每个 query 每 mode 重复次数")
     p.add_argument("--max-attempts", type=int, default=3)
     p.add_argument("--backoff-base-s", type=float, default=1.0)
-    p.add_argument("--warmup", type=int, default=1)
+    p.add_argument("--warmup", type=int, default=1,
+                   help="每档预热请求数；预热题从清单外样本选取（不与正式题重叠，"
+                        "避免 prefix cache 命中污染正式请求）")
     p.add_argument("--mode", choices=("stream", "nonstream", "both"), default="nonstream")
     p.add_argument("--max-output-tokens", type=int, default=256)
     p.add_argument("--temperature", type=float, default=0.0)
@@ -716,6 +755,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     queries: List[Dict[str, Any]] = []
     evaluators: Dict[str, Any] = {}
+    items_by_dataset: Dict[str, List[Dict[str, Any]]] = {}
     if args.query_source == "data":
         # 原生能力集全量模式：无需 results/bench；用 evaluator.load_data 的 prompt + 原生判分
         for ds in ds_list:
@@ -725,6 +765,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 items = evaluator.load_data("test")
             except Exception as exc:
                 raise SystemExit(f"{ds}: 加载评测集失败（缺数据或依赖？）: {exc}") from exc
+            items_by_dataset[ds] = list(items)
             queries.extend(build_queries_from_items(ds, items, args.limit_per_dataset))
         src_label = "data/ 原生能力集（非 882 对齐）"
     elif args.query_source == "882":
@@ -739,7 +780,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"{SOURCE_MODEL}/ 存在且 config/baseline_config_edge.yaml 指向正确")
         queries = build_queries(records, only=only, limit_per_dataset=args.limit_per_dataset)
         for ds in {q["dataset_id"] for q in queries}:
-            evaluators[ds] = evaluator_factory.get_evaluator(ds)
+            evaluator = evaluator_factory.get_evaluator(ds)
+            evaluators[ds] = evaluator
+            # record_index 与 load_data 行序对齐，加载原始集用于挑选清单外 warmup 样本
+            items_by_dataset[ds] = list(evaluator.load_data("test"))
         src_label = f"{SOURCE_MODEL} 882 题对齐"
     else:
         # manifest 模式：按用户抽样清单取题（所有模型共用同一份清单）
@@ -750,7 +794,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             raise SystemExit(f"manifest 为空：{args.manifest}")
         needed = [d for d in DS_ORDER
                   if d in {e.get("dataset_id") for e in manifest}]
-        items_by_dataset: Dict[str, List[Dict[str, Any]]] = {}
         for ds in needed:
             try:
                 evaluator = evaluator_factory.get_evaluator(ds)
@@ -779,6 +822,17 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     client = _make_client(target["base_url"], target["api_model"], args.timeout)
 
+    # 预热样本：数量按最大并发档准备，覆盖整个 ladder，任何档位都不与正式题重叠
+    warmup_queries: List[Dict[str, Any]] = []
+    if args.warmup > 0:
+        warmup_queries = pick_warmup_queries(queries, items_by_dataset,
+                                             min(max(args.concurrency), len(queries)))
+        if warmup_queries:
+            picks = [(q["dataset_id"], q["record_index"]) for q in warmup_queries]
+            print(f"[warmup] 使用清单外样本（不与正式题重叠）：{picks}")
+        else:
+            print("[warn] 正式清单已覆盖全部样本，无清单外 warmup 题，预热改为跳过")
+
     stages: List[Dict[str, Any]] = []
     abort_info: Optional[Dict[str, Any]] = None
     live_counters_file = args.live_counters_file
@@ -796,7 +850,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             stage_queries = shard_queries(queries, n_levels, level_idx)
         print(f"[stage] concurrency={concurrency} queries={len(stage_queries)}", flush=True)
         summary, requests = run_stage(concurrency, stage_queries, client, evaluators, args,
-                                      workload_counters_path=live_counters_file)
+                                      workload_counters_path=live_counters_file,
+                                      warmup_queries=warmup_queries)
         stages.append(summary)
         write_json(os.path.join(out_dir, f"stage_{concurrency}.json"), summary)
         write_jsonl(os.path.join(out_dir, f"stage_{concurrency}_requests.jsonl"), requests)

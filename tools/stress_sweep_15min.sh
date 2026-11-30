@@ -78,7 +78,7 @@ run_dim() {
       --temperature 0.0 \
       --top-p 1.0 \
       --seed 42 \
-      --warmup 1 \
+      --warmup 0 \
       --timeout 3600 \
       --out "$unit/bench" \
       --live-counters-file "$unit/workload.jsonl" \
