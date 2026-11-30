@@ -12,7 +12,7 @@
 #
 # 依赖：
 #   - splash 服务在 127.0.0.1:18080 在线（模型 Qwen/Qwen3.8-27B）。
-#   - 用户手动启动的 powermetrics 正在写 /Users/jiuwen/powermetrics_qwen38.txt。
+#   - 用户手动启动的 powermetrics 正在写 /Users/jiuwen/AA/Qwen3.8-27B/powermetrics_qwen38.txt。
 #   - 带宽校准曲线：results/bandwidth_calibration_clean.json（已生成）。
 #
 # 时间估算（max-output-tokens 10000，实际输出长度按题而定）：
@@ -21,7 +21,9 @@ set -u
 cd "$HOME/AA"
 
 TS=$(date +%Y%m%d_%H%M%S)
-OUT="$HOME/AA/results/contention_300_$TS"
+# Qwen3.8-27B 相关产物统一归档到模型目录（SOP 约定）；换模型时改这里。
+MD="$HOME/AA/Qwen3.8-27B"
+OUT="$MD/results/contention_300_$TS"
 mkdir -p "$OUT"
 
 PY="$HOME/AA/.venv-314/bin/python"
@@ -32,12 +34,12 @@ nohup "$PY" tools/run_contention_bench.py \
   --resources cpu,gpu,bandwidth \
   --tiers 20,40,60,80 \
   --bench-args "--engine splash-qwen38 --query-source data --concurrency 1 --mode stream --limit-per-dataset 4 --max-output-tokens 10000 --temperature 0.0 --seed 42" \
-  --monitor-args "--powermetrics-file /Users/jiuwen/powermetrics_qwen38.txt --follow-powermetrics --start-at-end --gpu-max-freq-mhz 1620" \
+  --monitor-args "--powermetrics-file /Users/jiuwen/AA/Qwen3.8-27B/powermetrics_qwen38.txt --follow-powermetrics --start-at-end --gpu-max-freq-mhz 1620" \
   --theoretical-bandwidth-gb-s 273 \
   --calibration-file "$HOME/AA/results/bandwidth_calibration_clean.json" \
   > "$OUT/run.log" 2>&1 &
 
 PID=$!
 echo "$PID" > "$OUT/run.pid"
-echo "$OUT" > "$HOME/AA/results/.last_contention_300"
+echo "$OUT" > "$MD/results/.last_contention_300"
 echo "OUT=$OUT PID=$PID"

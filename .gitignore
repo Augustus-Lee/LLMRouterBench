@@ -285,3 +285,9 @@ results/inference
 run_sgibench.sh
 # Mac 性能评测原始数据（可由 bench 脚本重建；汇总表与图表保留提交）
 results/mac_benchmark/raw/
+
+# 采集结果目录（大体积，可由 sample_*/bench 脚本重建，不提交）
+results/
+
+# Trae IDE 本地配置
+.trae/

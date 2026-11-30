@@ -163,8 +163,7 @@ def build_queries_from_manifest(manifest: Iterable[Dict[str, Any]],
                         "prompt": str(prompt),
                         "ground_truth": item.get("answer"),
                         "origin_query": item.get("origin_query", "")})
-    order = {d: i for i, d in enumerate(DS_ORDER)}
-    queries.sort(key=lambda q: (order.get(q["dataset_id"], len(order)), q["record_index"]))
+    # 保持 manifest 原始顺序（不按数据集强制排序，支持打散交错）
     return queries
 
 
