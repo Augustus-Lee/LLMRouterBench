@@ -98,13 +98,16 @@ def build_allocation(groups: "OrderedDict[str, List[int]]") -> List[List[int]]:
 
 def write_shards(groups: "OrderedDict[str, List[int]]", M: List[List[int]],
                  out_dir: Path) -> None:
-    """按配额矩阵从各组取题，交错写入 13 个分片文件。"""
+    """按配额矩阵从各组取题，交错写入 13 个分片文件。
+
+    游标跨分片全局递进：每个数据集的题目按清单顺序依次分给各分片，
+    保证 (dataset_id, record_index) 在全部分片中恰好出现一次（无重叠、无遗漏）。
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     n_ds = len(DS_ORDER)
-    stats: Dict[str, Dict[str, int]] = {}
+    idx = [0] * n_ds  # 各数据集的全局取题游标（跨分片递增，不重置）
     for i, row in enumerate(M):
         remain = list(row)
-        idx = [0] * n_ds
         entries: List[tuple] = []  # (dataset_id, record_index)
         total = SHARD_SIZES[i]
         while len(entries) < total:
@@ -127,9 +130,21 @@ def write_shards(groups: "OrderedDict[str, List[int]]", M: List[List[int]],
         dist = OrderedDict((ds, 0) for ds in DS_ORDER)
         for ds, _ in entries:
             dist[ds] += 1
-        stats[f"shard_{i + 1:02d}"] = dict(dist)
         print(f"  shard_{i + 1:02d} n={total:2d} "
               + " ".join(f"{ds.split('_')[0][:8]}={c}" for ds, c in dist.items()))
+
+    # 防回归校验：全部 (dataset_id, record_index) 必须全局唯一且总数 == 清单题数
+    seen: set = set()
+    for ds in DS_ORDER:
+        for rec in groups[ds]:
+            key = (ds, rec)
+            if key in seen:
+                raise SystemExit(f"[shards] 校验失败：{key} 重复出现")
+            seen.add(key)
+    n_manifest = sum(len(v) for v in groups.values())
+    if len(seen) != n_manifest:
+        raise SystemExit(f"[shards] 校验失败：唯一题数 {len(seen)} != 清单题数 {n_manifest}")
+    print(f"[shards] 唯一性校验通过：{len(seen)} 题无重叠、无遗漏")
     return
 
 
