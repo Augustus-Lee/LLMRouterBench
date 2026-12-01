@@ -13,7 +13,7 @@
 - 用户 fork：`https://github.com/Augustus-Lee/LLMRouterBench.git`（`origin`）
 - 当前分支：`main`，跟踪 `origin/main`
 - 本次核对时 HEAD：`6805b5d bench: 补齐端侧精品模型测试指标字段(P1)+CPU簇监控(P3)`
-- 当前默认只在 `macmini-m5-jiuwen` 上做端侧大模型评测；不主动连接其他机器。
+- 端侧大模型评测不固定单台机器，按任务在 `macmini-m5-jiuwen` / `macmini`(synco) 间切换，以用户本次点名决定。
 - 代码修改默认从最新 `origin/main` 开 `codex/` 前缀分支；不要直接向上游 `upstream` 推送。
 - 提交前先看 `git status`：工作区可能已有用户未提交的文档，不能擅自删除、覆盖或混入无关提交。
 
@@ -147,27 +147,26 @@ python tools/monitor_machine.py \
 
 注意：`sudo powermetrics` 属于提权命令，执行前必须先获得用户批准；不要在未授权时采集。
 
-## 6. 当前评测机器（仅 jiuwen）
+## 6. 当前评测机器（多台，不固定）
 
-当前默认只在 `macmini-m5-jiuwen` 上做端侧评测。除非用户明确点名，不主动连接其他 Mac mini。
+端侧评测机器不固定，按任务在下列机器上执行，以用户本次点名为准。
 
-| 项目 | 值 |
-|---|---|
-| SSH alias | `macmini-m5-jiuwen` |
-| IP | `192.168.3.5` |
-| 用户 | `jiuwen` |
-| 硬件 | Apple M5 Pro，20 核 GPU，64GB 统一内存 |
-| 角色 | 端侧大模型能力/性能评测主测机 |
-| 最近记录 | `Ollama 127.0.0.1:11435` 服务 `qwen3.6:35b-a3b-q4_K_M`；Splash/18080 是否在线需每次重新核实 |
+| SSH alias | IP | 用户 | 硬件 | 角色 |
+|---|---|---|---|---|
+| `macmini-m5-jiuwen` | 192.168.3.5 | jiuwen | M5 Pro，20 核 GPU，64GB | 端侧评测（Splash/18080） |
+| `macmini` | 192.168.3.13 | synco | M5 Pro，20 核 GPU，64GB（18 核 CPU） | 端侧评测 |
+| `macmini-m4-admin` | 192.168.3.7 | admin | 历史资料 | 默认不评测 |
 
 说明：
 - `NVIDIA PAIR` 只是聚合/代理层，不能仅凭 model inventory 判断权重已安装。
 - 正式评测必须记录模型仓库/revision、量化、文件大小、引擎版本、上下文、KV cache、并发、预热、采样参数、峰值内存、swap。
-- 3.13 和 3.7 机器是历史资料，当前默认不连接、不评测。
+- `macmini`（3.13，synco）已纳入端侧评测；`macmini-m4-admin`（3.7）仍为历史资料，默认不评测。
+- `ollama serve`（约 PID 8375）只做请求调度，GPU 真正工作是它拉起的子进程 **`llama-server`**；统计 GPU 占用务必匹配 `llama-server`，匹配 `ollama` 会得到 0%。
+- 进程级 GPU 忙时占比可零依赖、无 sudo 直接读（`metalmeter` 库不存在，是幻觉；`darwin-perf` 存在但 jiuwen 上装不了，而其封装的就是这套 ioreg 数据）：`ioreg -a -l -w0` 中 `AGXAcceleratorG17X → IORegistryEntryChildren[] → AGXDeviceUserClient`，`IOUserClientCreator` 给出 `"pid N, name"`，`AppUsage[].accumulatedGPUTime`(ns) 为累计 GPU 时间；`gpu_util_pct = Δns / Δwall_s / 1e7`。系统级 `Device Utilization %`（`PerformanceStatistics`）与 powermetrics `GPU HW active residency` 同类（全机合集）。实测 512 token 对照：`llama-server` 全窗口 ~45%、decode ~97%；系统级 Device Utilization 峰值 ~94%。
 
-## 7. AI 连接远端 Mac（当前默认 jiuwen）的强制安全规范
+## 7. AI 连接远端 Mac 的强制安全规范
 
-> **适用范围：** AI 通过 SSH、`scp`、`rsync`、远程命令、远程 API/端口转发或图形界面连接 `macmini-m5-jiuwen` 时，均必须遵守本节；如确需访问其他机器，必须先由用户明确点名。本节优先级高于本文件后续命令示例和效率偏好；如有冲突，以本节为准。
+> **适用范围：** AI 通过 SSH、`scp`、`rsync`、远程命令、远程 API/端口转发或图形界面连接上述任意评测机器（`macmini-m5-jiuwen`、`macmini` 等）时，均必须遵守本节；如确需访问未列出机器，必须先由用户明确点名。本节优先级高于本文件后续命令示例和效率偏好；如有冲突，以本节为准。
 >
 > **核心原则：监控与只读检查从宽；在批准工作区内新建普通文件/目录从宽；删除、覆盖、系统变更和重资源操作从严；无法确认时停止并询问。**
 >

@@ -253,8 +253,11 @@ def make_request_record(query: Dict[str, Any], raw: Dict[str, Any],
     cache_hit_tokens = raw.get("cache_hit_tokens")
     prefill_tokens = None
     if prompt_tokens is not None:
-        prefill_tokens = (prompt_tokens - cache_hit_tokens
-                          if isinstance(cache_hit_tokens, int) else prompt_tokens)
+        prefill_tokens = (
+            max(0, prompt_tokens - cache_hit_tokens)
+            if isinstance(cache_hit_tokens, int)
+            else prompt_tokens
+        )
 
     return {
         "sample_id": f"{query['dataset_id']}:{query['record_index']}",
@@ -279,7 +282,9 @@ def make_request_record(query: Dict[str, Any], raw: Dict[str, Any],
         "cache_hit_tokens": cache_hit_tokens,
         "prefill_tokens": prefill_tokens,
         "decode_tokens": completion_tokens,
-        "prefill_tok_per_s": raw.get("prefill_tok_per_s"),
+        "prefill_tok_per_s": (prefill_tokens / raw["prefill_s"]
+                              if prefill_tokens and raw.get("prefill_s")
+                              else raw.get("prefill_tok_per_s")),
         "decode_tok_per_s": raw.get("decode_tok_per_s"),
         "prefill_s": raw.get("prefill_s"),
         "decode_s": raw.get("decode_s"),

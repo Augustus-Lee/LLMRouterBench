@@ -23,9 +23,9 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 RESOURCES = ["cpu", "gpu", "bandwidth", "memory"]
-RESOURCE_LABEL = {"cpu": "CPU", "gpu": "GPU", "bandwidth": "带宽", "memory": "内存"}
+RESOURCE_LABEL = {"cpu": "CPU", "gpu": "GPU", "bandwidth": "带宽", "memory": "内存", "baseline": "基线"}
 TIER_UNIT = {"cpu": "%", "gpu": "%", "bandwidth": "%"}
-SERIES_COLOR = {"cpu": "#2563eb", "gpu": "#059669", "bandwidth": "#d97706", "memory": "#7c3aed"}
+SERIES_COLOR = {"cpu": "#2563eb", "gpu": "#059669", "bandwidth": "#d97706", "memory": "#7c3aed", "baseline": "#6b7280"}
 
 METRICS = [
     ("ttft", "ttft_s", "首 token 时延 TTFT vs 档位", "TTFT (s)", lambda v: f"{v:.3f} s"),
@@ -33,6 +33,9 @@ METRICS = [
     ("prefill_tps", "prefill_tok_per_s", "预填充吞吐 Prefill vs 档位", "Prefill (tok/s)", lambda v: f"{v:.1f} tok/s"),
     ("e2e", "e2e_s", "端到端时延 E2E vs 档位", "E2E (s)", lambda v: f"{v:.2f} s"),
 ]
+
+THEORETICAL_BANDWIDTH_GB_S = 273.0
+EFFECTIVE_DECODE_BYTES_PER_TOKEN_GB = 4.56
 
 DATASET_ORDER = ["gpqa", "mmlupro", "math500", "arcc", "gsm8k", "mmlu"]
 DATASET_LABEL = {
@@ -52,6 +55,22 @@ def _finite(v: Any) -> bool:
 def _mean(vals: List[float]) -> Optional[float]:
     vals = [float(v) for v in vals if _finite(v)]
     return sum(vals) / len(vals) if vals else None
+
+
+def _metric_value(row: Dict[str, Any], key: str, field: str) -> Any:
+    """读取单个请求的指标值；prefill_tps 用有效 prefill_tokens 修正口径。"""
+    if key in ("prefill_tps", "prefill_tok_per_s"):
+        pt = row.get("prefill_tokens")
+        ps = row.get("prefill_s")
+        if not _finite(pt):
+            prompt_tokens = row.get("prompt_tokens")
+            cache_hit_tokens = row.get("cache_hit_tokens")
+            if _finite(prompt_tokens):
+                pt = (max(0, float(prompt_tokens) - float(cache_hit_tokens))
+                      if _finite(cache_hit_tokens) else float(prompt_tokens))
+        if _finite(pt) and _finite(ps) and float(ps) > 0:
+            return float(pt) / float(ps)
+    return row.get(field)
 
 
 def read_jsonl(path: Path) -> List[Dict[str, Any]]:
@@ -81,14 +100,18 @@ def parse_run_log(root: Path) -> Dict[str, Dict[str, Any]]:
         if not line.startswith("[unit]"):
             continue
         parts = line.split()
-        if len(parts) >= 5 and parts[1] in ("cpu", "gpu", "bandwidth", "memory"):
+        if len(parts) >= 5 and parts[1] in ("cpu", "gpu", "bandwidth", "memory", "baseline"):
             res, tier = parts[1], parts[2]
             key = f"{res}_{tier}"
             if " start " in line:
                 starts[key] = parts[-1]
             elif " end " in line:
                 m = meta.setdefault(key, {"resource": res, "tier": tier})
-                m["end"] = parts[-2]
+                try:
+                    end_i = parts.index("end")
+                    m["end"] = parts[end_i + 1]
+                except ValueError:
+                    m["end"] = parts[-2]
                 m["bench_rc"] = parts[-1].split("=")[-1]
                 if key in starts:
                     m["start"] = starts[key]
@@ -97,7 +120,7 @@ def parse_run_log(root: Path) -> Dict[str, Dict[str, Any]]:
 
 def _monitor_means(mdir: Path) -> Dict[str, Optional[float]]:
     rows = read_jsonl(mdir / "metrics.jsonl")
-    cpu, mem_pct, mem_gib, gpu_usage, gpu_eff, gpu_power, gpu_freq, wired, swap = [], [], [], [], [], [], [], [], []
+    cpu, mem_pct, mem_gib, gpu_usage, gpu_eff, gpu_freq_util, gpu_power, gpu_freq, wired, swap = [], [], [], [], [], [], [], [], [], []
     for r in rows:
         c = r.get("cpu") or {}
         m = r.get("memory") or {}
@@ -113,6 +136,8 @@ def _monitor_means(mdir: Path) -> Dict[str, Optional[float]]:
             gpu_usage.append(float(g["gpu_usage_percent"]))
         if _finite(g.get("gpu_effective_utilization_percent")):
             gpu_eff.append(float(g["gpu_effective_utilization_percent"]))
+        if _finite(g.get("gpu_freq_utilization_percent")):
+            gpu_freq_util.append(float(g["gpu_freq_utilization_percent"]))
         if _finite(g.get("gpu_power_mw")):
             gpu_power.append(float(g["gpu_power_mw"]))
         if _finite(g.get("gpu_freq_mhz")):
@@ -127,6 +152,7 @@ def _monitor_means(mdir: Path) -> Dict[str, Optional[float]]:
         "mem_used_gib": _mean(mem_gib),
         "gpu_usage_pct": _mean(gpu_usage),
         "gpu_effective_pct": _mean(gpu_eff),
+        "gpu_freq_util_pct": _mean(gpu_freq_util),
         "gpu_power_mw": _mean(gpu_power),
         "gpu_freq_mhz": _mean(gpu_freq),
         "wired_gib": _mean(wired),
@@ -181,7 +207,7 @@ def load_baseline(baseline_monitor: Optional[str]) -> Optional[Dict[str, float]]
 def collect_unit(unit_dir: Path, meta: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     name = unit_dir.name
     parts = name.split("_")
-    if len(parts) < 2 or parts[0] not in ("cpu", "gpu", "bandwidth", "memory"):
+    if len(parts) < 2 or parts[0] not in ("cpu", "gpu", "bandwidth", "memory", "baseline"):
         return None
     resource = parts[0]
     try:
@@ -200,7 +226,8 @@ def collect_unit(unit_dir: Path, meta: Dict[str, Any]) -> Optional[Dict[str, Any
         ok = [r for r in rows if r.get("success", True) and _finite(r.get("ttft_s"))]
         metric = {}
         for key, field, _t, _y, _fmt in METRICS:
-            metric[key] = _mean([r.get(field) for r in ok if _finite(r.get(field))])
+            vals = [_metric_value(r, key, field) for r in ok]
+            metric[key] = _mean([v for v in vals if _finite(v)])
         metric["n"] = len(ok)
         metric["decode_s_mean"] = _mean([r.get("decode_s") for r in ok if _finite(r.get("decode_s"))])
         metric["prefill_s_mean"] = _mean([r.get("prefill_s") for r in ok if _finite(r.get("prefill_s"))])
@@ -222,11 +249,20 @@ def collect_unit(unit_dir: Path, meta: Dict[str, Any]) -> Optional[Dict[str, Any
 
     overall: Dict[str, Any] = {"n": len(all_ok)}
     for key, field, _t, _y, _fmt in METRICS:
-        overall[key] = _mean([r.get(field) for r in all_ok if _finite(r.get(field))])
+        vals = [_metric_value(r, key, field) for r in all_ok]
+        overall[key] = _mean([v for v in vals if _finite(v)])
     overall["decode_s_mean"] = _mean([r.get("decode_s") for r in all_ok if _finite(r.get("decode_s"))])
     overall["prefill_s_mean"] = _mean([r.get("prefill_s") for r in all_ok if _finite(r.get("prefill_s"))])
 
     workload_n = len(read_jsonl(unit_dir / "workload.jsonl"))
+    output_tokens_per_s = None
+    stage_one = unit_dir / "bench" / "stage_1.json"
+    if stage_one.exists():
+        try:
+            sj = json.loads(stage_one.read_text(encoding="utf-8"))
+            output_tokens_per_s = sj.get("output_tokens_per_s")
+        except Exception:
+            output_tokens_per_s = None
     m = meta.get(name, {})
     return {
         "name": name,
@@ -241,6 +277,7 @@ def collect_unit(unit_dir: Path, meta: Dict[str, Any]) -> Optional[Dict[str, Any
         "accuracy": round(n_correct / n_scored, 4) if n_scored else None,
         "overall": overall,
         "stages": stages,
+        "output_tokens_per_s": output_tokens_per_s,
         "dataset_acc": dataset_acc,
         "monitor": _monitor_means(unit_dir / "monitor"),
         "stressor": _stressor_means(unit_dir),
@@ -272,13 +309,13 @@ def compute_field_stats(root: Path) -> Dict[str, Any]:
         ("ttft_s", "ttft_s"),
         ("decode_s", "decode_s"),
         ("e2e_s", "client_e2e_s"),
-        ("cache_hit_tokens", "cache_hit_tokens"),
         ("server_wall_s", "server_wall_s"),
         ("retry_count", "retry_count"),
     ]
     numerics = []
     for key, label in num_fields:
-        vals = [float(r[key]) for r in rows if _finite(r.get(key))]
+        raw_vals = [_metric_value(r, key, key) for r in rows]
+        vals = [float(v) for v in raw_vals if _finite(v)]
         if not vals:
             omitted.append(label)
             continue
@@ -410,14 +447,11 @@ def build_metrics_stats_section(fs: Dict[str, Any]) -> str:
         omit_note = (
             '<div class="callout warn"><b>无值字段已隐藏：</b>'
             + "、".join(f"<code>{_esc(k)}</code>" for k in fs["omitted"])
-            + "（本轮 300 请求中均为空值 / null，按口径不展示）。</div>"
+            + f"（本轮 {total} 请求中均为空值 / null，按口径不展示）。</div>"
         )
 
-    cache_hit = next((s for s in fs["numerics"] if s["label"] == "cache_hit_tokens"), None)
     retry = next((s for s in fs["numerics"] if s["label"] == "retry_count"), None)
     parts_extra = []
-    if cache_hit:
-        parts_extra.append(f"cache_hit_tokens 合计 {tf(cache_hit['total'])}（Splash KV cache 命中）")
     if retry and retry["max"] == 0:
         parts_extra.append("retry_count 全为 0（无重试）")
     extra = "；".join(parts_extra)
@@ -431,7 +465,7 @@ def build_metrics_stats_section(fs: Dict[str, Any]) -> str:
 <h3>分类型与文本字段统计</h3>
 {cat_table}
 {omit_note}
-<div class="callout info"><b>口径说明：</b>prefill_tokens = prompt_tokens − cache_hit_tokens（缓存命中时扣减）；decode_tokens = completion_tokens；prefill_tps / decode_tps 对应数据字段 <code>prefill_tok_per_s</code> / <code>decode_tok_per_s</code>；client_e2e_s 对应 <code>e2e_s</code>；predicted_answer / gold_answer 对应 <code>prediction</code> / <code>ground_truth</code>。{extra}</div>
+<div class="callout info"><b>口径说明：</b>prefill_tokens = prompt_tokens − cache_hit_tokens（缓存命中时扣减）；decode_tokens = completion_tokens；prefill_tps = prefill_tokens / prefill_s（已扣除 cache_hit_tokens），decode_tps 对应数据字段 <code>decode_tok_per_s</code>；client_e2e_s 对应 <code>e2e_s</code>；predicted_answer / gold_answer 对应 <code>prediction</code> / <code>ground_truth</code>。{extra}</div>
 </section>"""
 
 
@@ -611,7 +645,7 @@ def scatter_grid_svg(
     parts.append(f'<text x="20" y="28" font-size="16" font-weight="800" fill="#0f172a">{_esc(title)}</text>')
 
     lx = 20
-    for r in ["cpu", "gpu", "bandwidth", "memory"]:
+    for r in ["cpu", "gpu", "bandwidth", "baseline"]:
         parts.append(f'<circle cx="{lx + 6}" cy="44" r="5" fill="{SERIES_COLOR[r]}"/>')
         parts.append(f'<text x="{lx + 16}" y="48" font-size="12" fill="#374151">{_esc(RESOURCE_LABEL[r])}</text>')
         lx += 24 + max(36, len(RESOURCE_LABEL[r]) * 13)
@@ -769,22 +803,11 @@ def build_html(units: List[Dict[str, Any]], baseline: Optional[Dict[str, float]]
         f'<div class="card"><div class="card-num">{len(units)}</div><div class="card-label">档位单元（13）</div></div>'
         f'<div class="card"><div class="card-num">{total_scored}</div><div class="card-label">已判分</div></div>'
         f'<div class="card"><div class="card-num">{(acc*100 if acc is not None else 0):.1f}%</div><div class="card-label">总准确率</div></div>'
-        f'<div class="card"><div class="card-num">14:23–19:30</div><div class="card-label">正式评测窗口</div></div>'
-        f'<div class="card"><div class="card-num">1/2/3/4</div><div class="card-label">并发阶梯</div></div>'
+        f'<div class="card"><div class="card-num">19:18–20:44</div><div class="card-label">正式评测窗口</div></div>'
+        f'<div class="card"><div class="card-num">1</div><div class="card-label">并发</div></div>'
     )
 
     tier_x = [f"{int(by_res['cpu'][i]['tier'])}%" for i in range(len(by_res["cpu"]))]
-
-    acc_series = [
-        {"name": RESOURCE_LABEL[r], "color": SERIES_COLOR[r],
-         "points": [u["accuracy"] * 100 if u["accuracy"] is not None else None for u in by_res[r]]}
-        for r in ["cpu", "gpu", "bandwidth"]
-    ]
-    acc_chart = line_chart_svg(
-        "准确率 vs 档位（每点 = 该档 23 题准确率）",
-        acc_series, tier_x, "准确率 (%)",
-        value_fmt=lambda v: f"{v:.1f}%",
-    )
 
     ds_total: Dict[str, Dict[str, int]] = {}
     for u in units:
@@ -811,26 +834,61 @@ def build_html(units: List[Dict[str, Any]], baseline: Optional[Dict[str, float]]
     acc_body = []
     for u in units:
         acc_body.append(
-            f"<tr><td>{u['name']}</td><td>{u['resource']}</td><td>{u['tier']:g}</td>"
+            f"<tr><td>{u['name']}</td><td>{RESOURCE_LABEL.get(u['resource'], u['resource'])}</td><td>{u['tier']:g}</td>"
             f"<td>{u['n_scored']}</td><td>{u['n_correct']}</td>"
             f"<td><b>{_f(u['accuracy']*100,1) if u['accuracy'] is not None else 'N/A'}%</b></td>"
             f"<td>{u['start']}–{u['end']}</td><td>{u['n_workload']}</td></tr>"
         )
 
     metric_charts: List[str] = []
+    baseline_units = [x for x in units if x["resource"] == "baseline"]
+    if baseline_units:
+        metric_tier_x = ["0%"] + tier_x
+    else:
+        metric_tier_x = tier_x
     for key, field, title, ylab, vfmt in METRICS:
-        series = [
-            {"name": RESOURCE_LABEL[r], "color": SERIES_COLOR[r],
-             "points": [u["overall"][key] for u in by_res[r]]}
-            for r in ["cpu", "gpu", "bandwidth"]
-        ]
-        metric_charts.append(line_chart_svg(title, series, tier_x, ylab, value_fmt=vfmt))
+        if key == "e2e":
+            continue
+        series = []
+        for r in ["cpu", "gpu", "bandwidth"]:
+            points = [u["overall"][key] for u in by_res[r]]
+            if baseline_units:
+                points = [baseline_units[0]["overall"][key]] + points
+            series.append({
+                "name": RESOURCE_LABEL[r],
+                "color": SERIES_COLOR[r],
+                "points": points,
+            })
+        metric_charts.append(line_chart_svg(title, series, metric_tier_x, ylab, value_fmt=vfmt))
+
+    bw_points = {r: [u.get("output_tokens_per_s") for u in by_res[r]] for r in ["cpu", "gpu", "bandwidth"]}
+    for r in bw_points:
+        if baseline_units:
+            bw_points[r] = [baseline_units[0].get("output_tokens_per_s")] + bw_points[r]
+    bandwidth_series = [
+        {"name": RESOURCE_LABEL[r], "color": SERIES_COLOR[r],
+         "points": [(_v * EFFECTIVE_DECODE_BYTES_PER_TOKEN_GB / THEORETICAL_BANDWIDTH_GB_S * 100.0)
+                    if _finite(_v) else None for _v in bw_points[r]]}
+        for r in ["cpu", "gpu", "bandwidth"]
+    ]
+    bandwidth_chart = line_chart_svg(
+        "Decode 有效带宽利用率 vs 档位",
+        bandwidth_series, metric_tier_x, "带宽利用率 (%)",
+        value_fmt=lambda v: f"{v:.1f}%",
+    )
 
     mt_head = (
         "<tr><th>资源</th><th>档位</th><th>TTFT (s)</th><th>Decode (tok/s)</th>"
         "<th>Prefill (tok/s)</th><th>E2E (s)</th><th>n</th></tr>"
     )
     mt_rows = []
+    for u in [x for x in units if x["resource"] == "baseline"]:
+        o = u["overall"]
+        mt_rows.append(
+            f"<tr><td>基线（无压测）</td><td><b>0</b></td>"
+            f"<td>{_f(o['ttft'])}</td><td>{_f(o['decode_tps'],1)}</td>"
+            f"<td>{_f(o['prefill_tps'],1)}</td><td>{_f(o['e2e'])}</td><td>{o['n']}</td></tr>"
+        )
     for r in ["cpu", "gpu", "bandwidth"]:
         for u in by_res[r]:
             o = u["overall"]
@@ -843,7 +901,7 @@ def build_html(units: List[Dict[str, Any]], baseline: Optional[Dict[str, float]]
     x_max = 64.0
     x_ref = baseline["gib"] if baseline else None
     x_ref_label = (
-        f'未启动大模型基线 {baseline["gib"]:.1f} GiB（{baseline["pct"]:.1f}%）' if baseline else None
+        f'评测开始参考线 {baseline["gib"]:.1f} GiB（{baseline["pct"]:.1f}%）' if baseline else None
     )
     mem_panels = []
     for key, field, _t, ylab, vfmt in METRICS:
@@ -861,7 +919,7 @@ def build_html(units: List[Dict[str, Any]], baseline: Optional[Dict[str, float]]
             })
         mem_panels.append({"title": ylab, "y_label": ylab, "value_fmt": vfmt, "points": pts})
     mem_chart = scatter_grid_svg(
-        "内存维度：机器内存已用 (GiB) → 模型指标（点 = 各档位实测，虚线 = 未启动大模型基线）",
+        "内存观察维度：机器内存已用 (GiB) → 模型指标（点 = 各档位实测，虚线 = 评测开始参考线）",
         mem_panels, "机器内存已用 (GiB)", x_max, x_ref=x_ref, x_ref_label=x_ref_label,
     )
 
@@ -872,7 +930,7 @@ def build_html(units: List[Dict[str, Any]], baseline: Optional[Dict[str, float]]
     mem_rows = []
     if baseline:
         mem_rows.append(
-            f"<tr><td><b>未启动大模型基线</b></td><td>{baseline['gib']:.1f}</td>"
+            f"<tr><td><b>评测开始监控基线</b></td><td>{baseline['gib']:.1f}</td>"
             f"<td>{baseline['pct']:.1f}%</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td></tr>"
         )
     for u in sorted(units, key=lambda x: (x["monitor"]["mem_used_gib"] or 0)):
@@ -890,9 +948,9 @@ def build_html(units: List[Dict[str, Any]], baseline: Optional[Dict[str, float]]
     body = f"""
 <div class="wrap">
 <header>
-<h1>Qwen3.8-27B 资源竞争评测报告（stress_sweep 20261128_142308）</h1>
-<p>300 题 / 13 档位单元 ｜ CPU / GPU / 带宽 / 内存四维竞争 ｜ 并发阶梯 1/2/3/4 ｜ 流式 stream</p>
-<p><span class="badge">Qwen3.8-27B Q4_K_M</span><span class="badge">Splash 18080</span><span class="badge">Mac M5 Pro / 64GB</span><span class="badge">14:23–19:30</span></p>
+<h1>Qwen3.8-27B 资源竞争评测报告（stress_sweep 20261130_191829）</h1>
+<p>140 题 / 13 档位单元 ｜ 基线 + CPU / GPU / 带宽竞争 ｜ 并发 1 ｜ 流式 stream</p>
+<p><span class="badge">Qwen3.8-27B Q4_K_M</span><span class="badge">Splash 18080</span><span class="badge">Mac M5 Pro / 64GB</span><span class="badge">19:18:29–20:43:59</span></p>
 </header>
 
 <section>
@@ -903,60 +961,62 @@ def build_html(units: List[Dict[str, Any]], baseline: Optional[Dict[str, float]]
 <tr><th>项目</th><th>值</th></tr>
 <tr><td>目标模型 / 引擎</td><td>Qwen3.8-27B / Splash（127.0.0.1:18080）</td></tr>
 <tr><td>权重格式</td><td>GGUF Q4_K_M + DFlash2</td></tr>
-<tr><td>评测模式</td><td>stream / max_output_tokens=10000 / 并发 1-2-3-4</td></tr>
-<tr><td>档位口径</td><td>cpu/gpu/bandwidth 用整机百分比档 20/40/60/80；memory 额外分配 5 GiB（实际收敛 1.9 GiB）</td></tr>
+<tr><td>评测模式</td><td>stream / max_output_tokens=4096 / 并发 1 / temperature=0.0 / seed=42</td></tr>
+<tr><td>档位口径</td><td>baseline_0 为无压测对照；CPU 为整机 used% 档；GPU / 带宽为压力强度 duty 档（20/40/60/80）；本轮无 memory 压测档</td></tr>
 <tr><td>机器</td><td>Jiuwen-MacMini（M5 Pro / 64GB）</td></tr>
 </table>
 <table>
 <tr><th>项目</th><th>值</th></tr>
-<tr><td>正式评测窗口</td><td>14:23:08 – 19:30:10（Asia/Shanghai）</td></tr>
-<tr><td>单元顺序</td><td>cpu 20/40/60/80 → gpu 20/40/60/80 → bandwidth 20/40/60/80 → memory 5</td></tr>
-<tr><td>每档题目数</td><td>23（memory 档 24），共 300</td></tr>
-<tr><td>GPU 数据来源</td><td>powermetrics（10:58–22:35 全窗口覆盖）</td></tr>
-<tr><td>机器监控</td><td>每档独立 monitor（2s 采样）</td></tr>
+<tr><td>正式评测窗口</td><td>19:18:29 – 20:43:59（Asia/Shanghai）</td></tr>
+<tr><td>单元顺序</td><td>baseline 0 → cpu 20/40/60/80 → gpu 20/40/60/80 → bandwidth 20/40/60/80</td></tr>
+<tr><td>每档题目数</td><td>baseline 20；其余档各 10，共 140</td></tr>
+<tr><td>GPU 数据来源</td><td>powermetrics（18:49:03–20:45:00，覆盖评测窗口）</td></tr>
+<tr><td>机器监控</td><td>每档独立 monitor（2s 采样）＋全局 monitor / powermetrics</td></tr>
 </table>
 </div>
-<div class="callout info"><b>数据口径：</b>档位维度——X 为目标档位百分比，同图三条折线 = CPU / GPU / 带宽，Y 为该档全部请求（并发 1-4 混合，约 23 题）的平均值；内存维度——X 为机器内存已用 (GiB)，点为各档位实测，虚线为未启动大模型基线；鼠标悬停数据点可查看具体数值。</div>
+<div class="callout info"><b>数据口径：</b>档位维度——X 为目标档位百分比，同图三条折线 = CPU / GPU / 带宽，Y 为该档全部 10 个请求（并发 1）的平均值；内存观察维度——X 为机器内存已用 (GiB)，点为各档位实测；鼠标悬停数据点可查看具体数值。GPU / 带宽档位表示压测 duty 强度，不是实时利用率。</div>
 </section>
 
 <section>
 <h2>二、大模型完成准确率</h2>
-<div>{acc_chart}</div>
-<h3>数据集维度准确率（300 题合计）</h3>
+<h3>数据集维度准确率（140 题合计）</h3>
 <div class="table-wrap"><table>{ds_head}{''.join(ds_rows)}</table></div>
 <h3>各档位单元准确率明细</h3>
 <div class="table-wrap"><table>{acc_head}{''.join(acc_body)}</table></div>
-<div class="callout warn"><b>带宽 80% 档准确率异常：</b>带宽 20/40/60% 档准确率为 87–91%，但 80% 档降至 <b>69.6%</b>（16/23）；memory 5 GiB 单档为 95.8%（23/24）。</div>
+<div class="callout warn"><b>准确率波动较大：</b>stress 档准确率在 60%–100% 间波动；GPU 20% 档最低（6/10），CPU 80% 与带宽 40% 档最高（10/10）。每档仅 10 题，不宜将单档准确率差异直接归因于资源竞争。</div>
 </section>
 
 <section>
 <h2>三、模型侧指标 vs 档位（核心）</h2>
 <h3>3.1 档位维度（CPU / GPU / 带宽）</h3>
-<p class="muted">每个模型侧指标一张图：同图三条折线 = CPU / GPU / 带宽；X = 目标档位百分比；Y = 该档全部请求（并发 1-4 混合）的平均值；鼠标悬停数据点显示具体数值。</p>
+<p class="muted">每个模型侧指标一张图：同图三条折线 = CPU / GPU / 带宽；X = 目标档位百分比；Y = 该档全部 10 个请求（并发 1）的平均值；鼠标悬停数据点显示具体数值。<b>0% 点为 baseline_0 无压测对照</b>，三条折线共用该点。Prefill 图已按 <code>prefill_tokens = prompt_tokens − cache_hit_tokens</code> 修正。</p>
 {''.join(f'<div>{c}</div>' for c in metric_charts)}
+<h3>Decode 有效带宽利用率 vs 档位</h3>
+<p class="muted">估算口径：<code>output_tokens_per_s × 4.56 GB/token ÷ 273 GB/s</code>；其中 4.56 GB/token 为 DFlash2 投机解码摊薄后的有效主权重读取量，273 GB/s 为 M5 Pro 理论带宽。</p>
+<div>{bandwidth_chart}</div>
 <h3>档位均值汇总表</h3>
 <div class="table-wrap"><table>{mt_head}{''.join(mt_rows)}</table></div>
 
-<h3>3.2 内存维度（机器内存已用 → 模型指标）</h3>
-<p class="muted">大模型常驻后机器内存已接近饱和，额外内存压测空间很小（memory_5 档实际仅额外分配 1.9 GiB）。下图以「机器内存已用 (GiB)」为 X 轴，点为各档位实测值（按资源着色），灰色虚线为未启动大模型时的内存基线；鼠标悬停可查看具体数值。</p>
+<h3>3.2 内存观察维度（机器内存已用 → 模型指标）</h3>
+<p class="muted">本轮没有 memory 压测档；下图保留为内存观察维度，以「机器内存已用 (GiB)」为 X 轴，点为各档位实测值（按资源着色）。由于全局监控从评测开始时启动，下图使用评测开始时的内存水平作参考，不代表模型加载前基线。</p>
 <div>{mem_chart}</div>
 <h3>内存占用与模型指标明细（按内存占用升序）</h3>
 <div class="table-wrap"><table>{mem_head}{''.join(mem_rows)}</table></div>
-<div class="callout warn"><b>内存维度解读：</b>未启动大模型时机器内存仅约 {_f(baseline['gib'],1) if baseline else '—'} GiB（{_f(baseline['pct'],1) if baseline else '—'}%）；模型常驻后各档位内存已达 {_f(min((u['monitor']['mem_used_gib'] or 0) for u in units),1)}–{_f(max((u['monitor']['mem_used_gib'] or 0) for u in units),1)} GiB（89–96%），自身占用约 45+ GiB。memory_5 档（60.3 GiB）decode 46.0 tok/s、TTFT 0.476 s，与其他档位相当——内存维度未观察到明显竞争劣化，各档位指标差异主要由 CPU/GPU/带宽竞争引起。</div>
+<div class="callout warn"><b>内存观察解读：</b>评测开始时机器内存已约 58.9 GiB（约 92.0%）；各档位监控均值约 {_f(min((u['monitor']['mem_used_gib'] or 0) for u in units),1)}–{_f(max((u['monitor']['mem_used_gib'] or 0) for u in units),1)} GiB。缺少模型加载前基线和独立 memory 压测档，因此不能据此拆分模型常驻占用，也不能推断内存竞争对模型指标的因果影响。</div>
 </section>
 
 {metrics_stats_section}
 
 <section>
 <h2>五、结论与注意事项</h2>
-<div class="callout warn"><b>GPU 档位影响最直接：</b>档位均值下 GPU decode 从 43.3 降至 25.9 tok/s（20%→80%），TTFT 从 0.43 升至 0.91 s，E2E 从 53.1 升至 113.4 s；模型推理本身已让 GPU 活跃驻留率接近 100%，duty 竞争更多体现为挤占可用算力预算。</div>
-<div class="callout"><b>带宽 80% 档双劣化：</b>吞吐与准确率同时明显下降（decode 33.9 tok/s、准确率 69.6%），高压测档需重点关注。</div>
-<div class="callout info"><b>内存维度：</b>模型本身占用约 45+ GiB，机器内存常驻即在 89–96%，额外压测仅 1.9 GiB 即触及 95% 保护上限——端侧 64GB 机器上内存余量是刚性约束，扩展内存竞争实验需先降低模型常驻占用（如减小 KV cache）。</div>
-<div class="callout info"><b>并发为伴随变量：</b>每档内并发 1→4 本身会改变各指标；本报告按档位将并发混合取平均，用于观察「档位 → 平均表现」的总体趋势。</div>
+<div class="callout warn"><b>GPU 竞争对解码吞吐影响最明显：</b>GPU duty 从 20%→80% 时，档位均值 decode 从 47.8 降至 28.3 tok/s；TTFT 从 0.529 升至 0.778 s。同期 GPU 实时使用率始终约 95%–100%，说明模型推理已把 GPU active residency 拉满，duty 竞争主要挤占可用算力预算。</div>
+<div class="callout"><b>带宽 80% 档吞吐下降：</b>带宽 duty 80% 下 decode 均值降至 36.1 tok/s、E2E 升至 41.7 s；准确率仍为 90%（9/10），本轮未复现上一轮吞吐与准确率同步劣化的现象。</div>
+<div class="callout info"><b>内存结论保持保守：</b>本轮无 memory 压测档，监控开始时内存已约 58.9 GiB，各档位均值在 56.1–63.1 GiB 之间；缺少模型加载前基线，不能估算模型常驻占用或评估内存竞争。</div>
+<div class="callout info"><b>样本量限制：</b>本轮全部请求并发为 1，每档 10 题（baseline 20 题）；准确率受题集构成和小样本影响较大，档位结论应以吞吐/时延趋势为主。</div>
 </section>
 
 <div class="footer">
-生成时间：2026-11-30（Asia/Shanghai）｜数据源：<code>results/10K/stress_sweep_20261128_142308</code>（14:23–19:30）｜内存基线来自 <code>results/10K/monitor</code>（模型加载前）｜指标口径对照 <code>docs/端侧精品模型测试指标_缺口分析与补齐方案.md</code>｜图表为内联 SVG，悬停可查看数值。
+生成时间：2026-12-01（Asia/Shanghai）｜数据源：<code>results/1201/stress_sweep_20261130_191829</code>（19:18:29–20:43:59）、<code>results/1201/monitor</code>、<code>results/1201/powermetrics_qwen38.txt</code>｜全局监控从评测开始时启动，未获得模型加载前内存基线｜指标口径对照 <code>docs/端侧精品模型测试指标_缺口分析与补齐方案.md</code>｜图表为内联 SVG，悬停可查看数值。
 </div>
 </div>
 <div id="chart-tip"></div>
@@ -967,7 +1027,7 @@ def build_html(units: List[Dict[str, Any]], baseline: Optional[Dict[str, float]]
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Qwen3.8-27B 资源竞争评测报告（stress_sweep 20261128_142308）</title>
+<title>Qwen3.8-27B 资源竞争评测报告（stress_sweep 20261130_191829）</title>
 <style>{CSS}</style>
 </head>
 <body>{body}</body>
@@ -1005,6 +1065,18 @@ def main() -> int:
     if baseline:
         print(f"[baseline] mem={baseline['gib']:.2f} GiB ({baseline['pct']:.1f}%)")
 
+    order = {"baseline": 0, "cpu": 1, "gpu": 2, "bandwidth": 3, "memory": 4}
+    units.sort(key=lambda u: (order.get(u["resource"], 99), u["tier"]))
+
+    if not baseline and args.baseline_monitor:
+        rows = read_jsonl(Path(args.baseline_monitor))
+        first = next((r for r in rows if _finite((r.get("memory") or {}).get("used_gib_approx"))), None)
+        if first:
+            m = first["memory"]
+            total = float(m.get("total_gib") or 64.0)
+            baseline = {"gib": float(m["used_gib_approx"]), "pct": float(m["used_gib_approx"]) / total * 100.0}
+            print(f"[start_baseline] mem={baseline['gib']:.2f} GiB ({baseline['pct']:.1f}%)")
+
     field_stats = compute_field_stats(root)
     print(f"[field_stats] total={field_stats['total']} omitted={field_stats['omitted']}")
 
@@ -1017,7 +1089,7 @@ def main() -> int:
         mp.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "root": str(root),
-            "generated_for_window": "2026-11-28 14:23:08 ~ 19:30:10 Asia/Shanghai",
+            "generated_for_window": "2026-11-30 19:18:29 ~ 20:43:59 Asia/Shanghai",
             "baseline_mem": baseline,
             "field_stats_summary": {
                 "total": field_stats["total"],

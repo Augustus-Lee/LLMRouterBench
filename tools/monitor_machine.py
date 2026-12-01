@@ -197,6 +197,9 @@ ANE_POWER_RE = re.compile(r"ANE Power:\s*([\d.]+)\s*mW", re.IGNORECASE)
 ANE_RES_RE = re.compile(r"ANE (?:HW )?(?:active residency|duty cycle):\s*([\d.]+)%", re.IGNORECASE)
 GPU_FREQ_RE = re.compile(r"GPU HW active frequency:\s*([\d.]+)\s*MHz", re.IGNORECASE)
 ANE_FREQ_RE = re.compile(r"ANE HW active frequency:\s*([\d.]+)\s*MHz", re.IGNORECASE)
+GPU_RES_STATES_RE = re.compile(
+    r"GPU (?:HW )?active residency:\s*[\d.]+\s*%\s*\((.*?)\)", re.IGNORECASE)
+GPU_FREQ_STATE_RE = re.compile(r"([\d.]+)\s*MHz:\s*([\d.]+)\s*%")
 THERMAL_RE = re.compile(r"(?:Thermal pressure|Current pressure level):\s*(\w+)", re.IGNORECASE)
 CLUSTER_RES_RE = re.compile(r"((?:P\d|E|S)-Cluster) HW active residency:\s*([\d.]+)%")
 CLUSTER_FREQ_RE = re.compile(r"((?:P\d|E|S)-Cluster) HW active frequency:\s*([\d.]+)\s*MHz")
@@ -209,6 +212,25 @@ POWER_SAMPLE_SPLIT_RE = re.compile(
 def _first_match(pattern: re.Pattern[str], text: str) -> Optional[float]:
     m = pattern.search(text)
     return float(m.group(1)) if m else None
+
+
+def parse_gpu_freq_states(text: str) -> List[Dict[str, float]]:
+    """解析「GPU HW active residency」括号内的逐频点活跃占比。
+
+    返回 ``[{freq_mhz, residency_percent}, ...]``，按出现顺序；无括号数据时返回 []。
+    括号内占比本就是活跃期 residency（空闲已由 ``GPU idle residency`` 单独给出），
+    可直接用于频率加权有效占用率 Σ(f_i×r_i)/f_max。
+    """
+    m = GPU_RES_STATES_RE.search(text)
+    if not m:
+        return []
+    states: List[Dict[str, float]] = []
+    for pm in GPU_FREQ_STATE_RE.finditer(m.group(1)):
+        states.append({
+            "freq_mhz": float(pm.group(1)),
+            "residency_percent": float(pm.group(2)),
+        })
+    return states
 
 
 def split_powermetrics_samples(text: str) -> List[str]:
@@ -234,6 +256,7 @@ def parse_powermetrics_sample(text: str) -> Dict[str, Optional[Any]]:
         "gpu_usage_percent": _first_match(GPU_RES_RE, text),
         "gpu_power_mw": _first_match(GPU_POWER_RE, text),
         "gpu_freq_mhz": _first_match(GPU_FREQ_RE, text),
+        "gpu_freq_states": parse_gpu_freq_states(text),
         "npu_power_mw": _first_match(ANE_POWER_RE, text),
         "npu_usage_percent": _first_match(ANE_RES_RE, text),
         "npu_freq_mhz": _first_match(ANE_FREQ_RE, text),
@@ -254,29 +277,57 @@ def parse_powermetrics_text(text: str) -> List[Dict[str, Optional[Any]]]:
 
 def derive_gpu_effective_utilization(
         gpu: Optional[Dict[str, Any]],
-        max_freq_mhz: Optional[float]) -> Optional[Dict[str, Any]]:
-    """在 GPU 采样上追加「有效频率利用率」等派生字段。
+        max_freq_mhz: Optional[float],
+        gpu_tdp_w: Optional[float] = None,
+        power_weight_alpha: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    """在 GPU 采样上追加「有效频率利用率」「功耗双维指数」等派生字段。
 
-    公式：effective_utilization = active_residency × active_freq / max_freq_mhz。
-    这是频率加权活跃率（捕捉 DVFS 降频），不是 ALU 吞吐利用率——Apple Silicon
-    无该硬件计数器，访存密集负载下 active_residency 接近 100%，该值退化为
-    频率利用率。max_freq_mhz 缺失/<=0 或 gpu 无对应字段时，派生字段保持 None。
+    - ``gpu_effective_utilization_percent``：频率加权有效占用率 = Σ(f_i×r_i)/f_max，
+      其中 (f_i, r_i) 取自「GPU HW active residency」括号内的逐频点活跃占比
+      （本就是活跃期 residency，空闲已单列）。无逐频点数据时回退为
+      active_residency × active_freq / f_max。
+    - ``gpu_compute_intensity_index``：功耗/算力双维指数
+      = gpu_effective_utilization_percent × (α + (1-α)·P/P_TDP)，仅在同时给出
+      ``gpu_tdp_w`` 与 ``power_weight_alpha`` 且 P>0 时计算。
+
+    两者都是吞吐/密集度代理，不是 ALU 占用率（Apple Silicon 无该硬件计数器）。
     """
     if not isinstance(gpu, dict):
         return gpu
     out = dict(gpu)
     freq = out.get("gpu_freq_mhz")
     residency = out.get("gpu_usage_percent")
+    freq_states = out.get("gpu_freq_states")
     freq_util: Optional[float] = None
     effective_util: Optional[float] = None
+
     if max_freq_mhz and max_freq_mhz > 0 and freq is not None:
         freq_util = round(float(freq) / float(max_freq_mhz) * 100.0, 2)
-        if residency is not None:
+
+    if max_freq_mhz and max_freq_mhz > 0:
+        if freq_states:
+            weighted = sum(
+                float(s.get("freq_mhz", 0.0)) * float(s.get("residency_percent", 0.0))
+                for s in freq_states)
+            effective_util = round(weighted / float(max_freq_mhz), 2)
+        elif freq is not None and residency is not None:
             effective_util = round(
                 float(residency) * float(freq) / float(max_freq_mhz), 2)
+
     out["gpu_freq_utilization_percent"] = freq_util
     out["gpu_effective_utilization_percent"] = effective_util
     out["gpu_max_freq_mhz"] = max_freq_mhz
+
+    power = out.get("gpu_power_mw")
+    intensity: Optional[float] = None
+    if (effective_util is not None and power is not None and power > 0
+            and gpu_tdp_w and gpu_tdp_w > 0 and power_weight_alpha is not None):
+        ratio = float(power) / (float(gpu_tdp_w) * 1000.0)  # mW -> W
+        factor = power_weight_alpha + (1.0 - power_weight_alpha) * ratio
+        intensity = round(effective_util * factor, 2)
+    out["gpu_compute_intensity_index"] = intensity
+    out["gpu_tdp_w"] = gpu_tdp_w
+    out["power_weight_alpha"] = power_weight_alpha
     return out
 
 
@@ -561,7 +612,9 @@ def build_final_metrics_row(
         compute_static: Dict[str, Any],
         timestamp: float,
         wall_time: float,
-        gpu_max_freq_mhz: Optional[float] = None) -> Dict[str, Any]:
+        gpu_max_freq_mhz: Optional[float] = None,
+        gpu_tdp_w: Optional[float] = None,
+        power_weight_alpha: Optional[float] = None) -> Dict[str, Any]:
     """以最后一个完整系统采样为基底构造退出汇总行。
 
     powermetrics 的最终补读只提供 GPU/NPU 字段；退出行仍必须保留最近一次
@@ -571,7 +624,8 @@ def build_final_metrics_row(
     row = copy.deepcopy(last_sample) if last_sample else {}
     row.pop("final_drain", None)
     if latest_gpu is not None:
-        row["gpu"] = derive_gpu_effective_utilization(latest_gpu, gpu_max_freq_mhz)
+        row["gpu"] = derive_gpu_effective_utilization(
+            latest_gpu, gpu_max_freq_mhz, gpu_tdp_w, power_weight_alpha)
     row["timestamp"] = round(timestamp, 3)
     row["wall_time"] = round(wall_time, 3)
     row["compute"] = copy.deepcopy(compute)
@@ -671,6 +725,15 @@ def make_charts(rows: List[Dict[str, Any]], out_dir: str) -> List[str]:
               "npu_power.png", "NPU power over time")
         plot(*series(["gpu", "gpu_freq_mhz"]), "GPU frequency (MHz)",
               "gpu_frequency.png", "GPU active frequency over time")
+        plot(*series(["gpu", "gpu_freq_utilization_percent"]),
+              "GPU freq utilization (%)",
+              "gpu_freq_utilization.png", "GPU frequency utilization over time")
+        plot(*series(["gpu", "gpu_effective_utilization_percent"]),
+              "GPU effective utilization (%)",
+              "gpu_effective_utilization.png", "GPU effective utilization over time")
+        plot(*series(["gpu", "gpu_compute_intensity_index"]),
+              "GPU compute intensity index",
+              "gpu_compute_intensity.png", "GPU compute intensity index over time")
         plot(*series(["gpu", "npu_freq_mhz"]), "NPU frequency (MHz)",
               "npu_frequency.png", "NPU active frequency over time")
         cluster_names = sorted({
@@ -718,6 +781,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gpu-max-freq-mhz", type=float, default=1620.0,
                         help="GPU 峰值频率参考（MHz），用于推导有效频率利用率；"
                              "0 或负值表示不推导，默认 1620")
+    parser.add_argument("--gpu-tdp-w", type=float, default=None,
+                        help="GPU 功耗标定上限（W），用于功耗/算力双维指数；"
+                             "实测峰值 ~70、解码 ~34，不给则不算该指数")
+    parser.add_argument("--power-weight-alpha", type=float, default=None,
+                        help="功耗/算力双维指数中频率权重 α∈[0,1]；不给则不算该指数")
     parser.add_argument("--powermetrics-file", default=None,
                         help="sudo powermetrics 文本输出；自动提取 GPU/NPU/温控")
     parser.add_argument("--follow-powermetrics", action="store_true",
@@ -844,6 +912,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         "quantization": args.quantization,
         "gpu_file": args.gpu_file,
         "gpu_max_freq_mhz": args.gpu_max_freq_mhz,
+        "gpu_tdp_w": args.gpu_tdp_w,
+        "power_weight_alpha": args.power_weight_alpha,
         "powermetrics_file": args.powermetrics_file,
         "follow_powermetrics": args.follow_powermetrics,
         "start_at_end": args.start_at_end,
@@ -894,14 +964,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             sample["wall_time"] = round(time.time(), 3)
             if latest_gpu is not None:
                 sample["gpu"] = derive_gpu_effective_utilization(
-                    latest_gpu, args.gpu_max_freq_mhz)
+                    latest_gpu, args.gpu_max_freq_mhz,
+                    args.gpu_tdp_w, args.power_weight_alpha)
             else:
                 nearest = min(gpu_by_t.keys(), key=lambda x: abs(x - t)) if gpu_by_t else None
                 if nearest is not None:
                     g = dict(gpu_by_t[nearest])
                     g.pop("timestamp", None)
                     sample["gpu"] = derive_gpu_effective_utilization(
-                        g, args.gpu_max_freq_mhz)
+                        g, args.gpu_max_freq_mhz,
+                        args.gpu_tdp_w, args.power_weight_alpha)
                 else:
                     sample["gpu"] = None
             events_in_window = (int((live_compute or {}).get("events_in_window") or 0)
@@ -945,7 +1017,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     for gpu_sample in drained_gpu:
         drain_row = build_final_metrics_row(
             last_sample, gpu_sample, drained_compute, compute_baseline,
-            time.monotonic() - started, time.time(), args.gpu_max_freq_mhz)
+            time.monotonic() - started, time.time(), args.gpu_max_freq_mhz,
+            args.gpu_tdp_w, args.power_weight_alpha)
         rows.append(drain_row)
         metrics_f.write(json.dumps(drain_row, ensure_ascii=False, sort_keys=True) + "\n")
         metrics_f.flush()
@@ -954,7 +1027,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         # 最终汇总行保留退出时的滑动窗口状态，供图表和阶段汇总使用。
         final_row = build_final_metrics_row(
             last_sample, latest_gpu, final_compute, compute_baseline,
-            time.monotonic() - started, time.time(), args.gpu_max_freq_mhz)
+            time.monotonic() - started, time.time(), args.gpu_max_freq_mhz,
+            args.gpu_tdp_w, args.power_weight_alpha)
         rows.append(final_row)
         metrics_f.write(json.dumps(final_row, ensure_ascii=False, sort_keys=True) + "\n")
         metrics_f.flush()

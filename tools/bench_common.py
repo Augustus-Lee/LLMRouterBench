@@ -516,15 +516,23 @@ class OpenAICompatClient:
         server_wall_s = _extract_server_wall_s(data)
         prefill_s, decode_s, source = extract_server_timings(data)
 
+        prefill_tokens = None
+        if prompt_tokens is not None:
+            prefill_tokens = (
+                max(0, prompt_tokens - cache_hit_tokens)
+                if isinstance(cache_hit_tokens, int)
+                else prompt_tokens
+            )
         prefill_tps = None
-        if prefill_s and prefill_s > 0 and prompt_tokens:
-            prefill_tps = prompt_tokens / prefill_s
+        if prefill_s and prefill_s > 0 and prefill_tokens:
+            prefill_tps = prefill_tokens / prefill_s
         decode_tps = None
         if decode_s and decode_s > 0 and completion_tokens:
             decode_tps = completion_tokens / decode_s
 
         return {
             "stream": False,
+            "prefill_tokens": prefill_tokens,
             "content": content,
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
@@ -664,15 +672,23 @@ class OpenAICompatClient:
             client_decode_s = max(0.0, last_chunk_t - first_content_t)
         prefill_s = server_prefill_s
         decode_s = server_decode_s if server_decode_s is not None else client_decode_s
+        prefill_tokens = None
+        if prompt_tokens is not None:
+            prefill_tokens = (
+                max(0, prompt_tokens - cache_hit_tokens)
+                if isinstance(cache_hit_tokens, int)
+                else prompt_tokens
+            )
         prefill_tps = None
-        if prefill_s and prefill_s > 0 and prompt_tokens:
-            prefill_tps = prompt_tokens / prefill_s
+        if prefill_s and prefill_s > 0 and prefill_tokens:
+            prefill_tps = prefill_tokens / prefill_s
         decode_tps = None
         if decode_s and decode_s > 0 and completion_tokens:
             decode_tps = completion_tokens / decode_s
 
         return {
             "stream": True,
+            "prefill_tokens": prefill_tokens,
             "content": "".join(content_parts) if content_parts else None,
             "reasoning_content": "".join(reasoning_parts) if reasoning_parts else None,
             "prompt_tokens": prompt_tokens,
