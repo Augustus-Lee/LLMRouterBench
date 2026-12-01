@@ -11,7 +11,7 @@
 ---------
 - ``cpu``       : ``multiprocessing`` 忙等进程，闭环 PID 调进程数，逼近整机 used%
 - ``memory``    : ``bytearray`` 分配匿名内存 + keeper 线程触页，整机总占用口径
-- ``gpu``       : MLX 小矩阵连乘（算力绑定）+ duty cycle 门控（duty↑→frequency↑）
+- ``gpu``       : MLX 双内核并发（访存 2048 matmul 抢带宽 + 算力 256 连乘抬频率）+ duty cycle 门控
 - ``bandwidth`` : numpy 大数组流式拷贝（释放 GIL），开环按理论带宽反推 worker 数
 
 口径说明（与 docs/端侧精品模型_资源占用竞争评测_设计方案.md 一致）
@@ -416,30 +416,41 @@ class MemoryStressor:
         self.buf = None
 
 
-# --- GPU 压测（MLX matmul + duty cycle） ------------------------------------
+# --- GPU 压测（MLX 双内核并发 + duty cycle） ----------------------------------
 
 
 class GPUStressor:
-    """GPU 压测（默认访存绑定，抢统一内存带宽）。
+    """GPU 压测：默认同时跑「访存绑定 + 算力绑定」两个内核（mixed），模拟真实负载。
 
-    默认 2048×2048 大矩阵 matmul，属访存绑定——与模型 decode 抢内存带宽，正好压到
-    decode 的真正瓶颈，使 decode/prefill 吞吐随 duty 单调下降（实测 59→30 tok/s）。
-    可选算力绑定：调小 ``--gpu-mat-size``（如 256）+ 增大 ``--gpu-mat-iters``，
-    用于抬升 GPU 频率/功耗；但模型 decode 不缺算力，算力绑定对吞吐几乎无影响。
+    mixed（默认）在 burst 窗口内并发提交两个内核：
+      - 访存内核（``--gpu-mem-mat-size``，默认 2048×2048 matmul）抢统一内存带宽，
+        正对 decode 的真正瓶颈（实测 decode/prefill 随 duty 单调下降 59→30 tok/s）。
+      - 算力内核（``--gpu-comp-mat-size``=256 + ``--gpu-comp-iters``=32 小矩阵连乘）
+        抬升 GPU 频率/功耗、抢算力，覆盖 prefill 的算力需求。
+      两内核由同一 duty cycle 门控（``--target`` / ``--gpu-duty``），burst 期间两个
+      工作线程各自向 GPU 提交、空闲期一起停，模拟真实进程同时抢带宽与算力。
+    可选单内核 ``--gpu-mode memory`` / ``compute``，沿用旧口径。
     注意 Apple GPU 的 DVFS 对 duty-cycle 是二值响应（空闲/连续），effective_utilization
     不是平滑可控量，仅作旁证记录，不作为档位轴。
     """
 
     def __init__(self, target: float, duty: Optional[float], status: StatusReporter,
-                 mat_size: int = 2048, mat_iters: int = 1) -> None:
+                 mode: str = "mixed",
+                 mem_mat_size: int = 2048, mem_iters: int = 1,
+                 comp_mat_size: int = 256, comp_iters: int = 32) -> None:
         self.target = target
         # duty 一阶近似 = target/100；可由 --gpu-duty 显式覆盖
         self.duty = duty if duty is not None else target / 100.0
         self.duty = max(0.01, min(1.0, self.duty))
-        self.mat_size = max(32, int(mat_size))
-        self.mat_iters = max(1, int(mat_iters))
+        self.mode = mode
+        self.mem_mat_size = max(32, int(mem_mat_size))
+        self.mem_iters = max(1, int(mem_iters))
+        self.comp_mat_size = max(32, int(comp_mat_size))
+        self.comp_iters = max(1, int(comp_iters))
         self.status = status
         self._stop = threading.Event()
+        self._gate = threading.Event()
+        self._threads: List[threading.Thread] = []
         self.mx = None
 
     def _import_mlx(self) -> None:
@@ -449,10 +460,51 @@ class GPUStressor:
         except ImportError:
             self.mx = None
 
+    def _mem_worker(self) -> None:
+        """访存绑定内核：大矩阵连乘，抢统一内存带宽。"""
+        mx = self.mx
+        n = self.mem_mat_size
+        a = mx.random.normal(shape=(n, n))
+        b = mx.random.normal(shape=(n, n))
+        while not self._stop.is_set():
+            self._gate.wait()
+            if self._stop.is_set():
+                break
+            acc = a
+            for _ in range(self.mem_iters):
+                acc = acc @ b
+            mx.eval(acc)
+
+    def _comp_worker(self) -> None:
+        """算力绑定内核：小矩阵多连乘，抬 GPU 频率/功耗、抢算力。"""
+        mx = self.mx
+        n = self.comp_mat_size
+        a = mx.random.normal(shape=(n, n))
+        b = mx.random.normal(shape=(n, n))
+        while not self._stop.is_set():
+            self._gate.wait()
+            if self._stop.is_set():
+                break
+            acc = a
+            for _ in range(self.comp_iters):
+                acc = acc @ b
+            mx.eval(acc)
+
+    def _start_workers(self) -> None:
+        self._gate.clear()
+        self._stop.clear()
+        self._threads = []
+        if self.mode in ("mixed", "memory"):
+            self._threads.append(threading.Thread(target=self._mem_worker, daemon=True))
+        if self.mode in ("mixed", "compute"):
+            self._threads.append(threading.Thread(target=self._comp_worker, daemon=True))
+        for t in self._threads:
+            t.start()
+
     def dry_run(self) -> None:
-        print(f"[gpu] target={self.target}% duty={self.duty:.3f} "
-              f"kernel=matmul({self.mat_size}x{self.mat_size})x{self.mat_iters} "
-              f"(默认访存绑定抢带宽；调小 mat_size 可切换算力绑定)")
+        print(f"[gpu] target={self.target}% duty={self.duty:.3f} mode={self.mode} "
+              f"mem=matmul({self.mem_mat_size}x{self.mem_mat_size})x{self.mem_iters} "
+              f"comp=matmul({self.comp_mat_size}x{self.comp_mat_size})x{self.comp_iters}")
 
     def run(self, duration: float) -> None:
         self._import_mlx()
@@ -460,34 +512,40 @@ class GPUStressor:
             print("[gpu] MLX 不可用，跳过 GPU 压测", flush=True)
             self.status.report({}, False, {"unavailable": True, "reason": "no_mlx"})
             return
-        mx = self.mx
-        n = self.mat_size
-        a = mx.random.normal(shape=(n, n))
-        b = mx.random.normal(shape=(n, n))
+        self._start_workers()
         burst_s = 0.05
-        idle_s = burst_s * (1.0 - self.duty) / self.duty
-        print(f"[gpu] start target={self.target}% duty={self.duty:.3f} "
-              f"kernel=matmul({n}x{n})x{self.mat_iters} burst={burst_s*1000:.0f}ms "
-              f"idle={idle_s*1000:.0f}ms", flush=True)
+        idle_s = burst_s * (1.0 - self.duty) / self.duty if self.duty < 1.0 else 0.0
+        if self.duty >= 1.0:
+            self._gate.set()
+        print(f"[gpu] start target={self.target}% duty={self.duty:.3f} mode={self.mode} "
+              f"mem=matmul({self.mem_mat_size})x{self.mem_iters} "
+              f"comp=matmul({self.comp_mat_size})x{self.comp_iters} "
+              f"burst={burst_s*1000:.0f}ms idle={idle_s*1000:.0f}ms", flush=True)
         started = time.monotonic()
-        while duration <= 0 or time.monotonic() - started < duration:
-            if self._stop.is_set():
-                break
-            # 计算区间：一条 K 次连乘图一次性 eval（K=1 即单次 matmul，摊销内核启动开销）
-            t0 = time.monotonic()
-            while time.monotonic() - t0 < burst_s and not self._stop.is_set():
-                acc = a
-                for _ in range(self.mat_iters):
-                    acc = acc @ b
-                mx.eval(acc)
-            self.status.report({"gpu_duty": round(self.duty, 3),
-                                "mat_size": n, "mat_iters": self.mat_iters}, True)
-            # 空闲区间
-            self._stop.wait(idle_s)
-        self._shutdown()
+        try:
+            while duration <= 0 or time.monotonic() - started < duration:
+                if 0.0 < self.duty < 1.0:
+                    self._gate.set()
+                    self._stop.wait(burst_s)
+                    self._gate.clear()
+                    self._stop.wait(idle_s)
+                else:
+                    self._stop.wait(1.0)
+                self.status.report({"gpu_duty": round(self.duty, 3),
+                                    "gpu_mode": self.mode,
+                                    "mem_mat_size": self.mem_mat_size,
+                                    "mem_iters": self.mem_iters,
+                                    "comp_mat_size": self.comp_mat_size,
+                                    "comp_iters": self.comp_iters}, True)
+        finally:
+            self._shutdown()
 
     def _shutdown(self) -> None:
         self._stop.set()
+        self._gate.set()  # 唤醒阻塞在 gate.wait() 的内核线程
+        for t in self._threads:
+            t.join(timeout=3)
+        self._threads = []
 
 
 # --- 带宽压测（numpy 流式拷贝，自测 GB/s + 校准） -----------------------------
@@ -719,10 +777,16 @@ def build_parser() -> argparse.ArgumentParser:
                    help="内存「额外分配量」口径：直接额外分配该 GiB（替代百分比档位）")
     p.add_argument("--gpu-duty", type=float, default=None,
                    help="GPU duty cycle 显式覆盖（0~1）；缺省=target/100")
-    p.add_argument("--gpu-mat-size", type=int, default=2048,
-                   help="GPU matmul 矩阵边长（默认 2048=访存绑定抢带宽；调小如 256 切算力绑定）")
-    p.add_argument("--gpu-mat-iters", type=int, default=1,
-                   help="GPU 单次 eval 连乘次数（默认 1=单次 matmul）")
+    p.add_argument("--gpu-mode", default="mixed", choices=("mixed", "memory", "compute"),
+                   help="GPU 内核组合：mixed=访存+算力并发（默认）；memory=仅访存；compute=仅算力")
+    p.add_argument("--gpu-mem-mat-size", type=int, default=2048,
+                   help="访存绑定内核矩阵边长（默认 2048，抢统一内存带宽）")
+    p.add_argument("--gpu-mem-iters", type=int, default=1,
+                   help="访存内核单次 eval 连乘次数（默认 1=单次 matmul）")
+    p.add_argument("--gpu-comp-mat-size", type=int, default=256,
+                   help="算力绑定内核矩阵边长（默认 256，抬 GPU 频率/功耗）")
+    p.add_argument("--gpu-comp-iters", type=int, default=32,
+                   help="算力内核单次 eval 连乘次数（默认 32）")
     p.add_argument("--theoretical-bandwidth-gb-s", type=float, default=None,
                    help="理论内存带宽 GB/s（带宽档反推 worker 数用）")
     p.add_argument("--bandwidth-worker-gb-s", type=float, default=8.0,
@@ -771,7 +835,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         s.run(args.duration)
     elif args.kind == "gpu":
         s = GPUStressor(target, args.gpu_duty, status,
-                        mat_size=args.gpu_mat_size, mat_iters=args.gpu_mat_iters)
+                        mode=args.gpu_mode,
+                        mem_mat_size=args.gpu_mem_mat_size, mem_iters=args.gpu_mem_iters,
+                        comp_mat_size=args.gpu_comp_mat_size, comp_iters=args.gpu_comp_iters)
         if args.dry_run:
             s.dry_run()
             return 0

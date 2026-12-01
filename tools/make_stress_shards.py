@@ -1,10 +1,9 @@
 # -*- coding: utf-8 -*-
-"""把 140 题评测清单切成 13 份分片，供 stress_sweep_15min.sh 的题数驱动模式使用。
+"""把 195 题评测清单切成 13 份分片，供 stress_sweep_15min.sh 的题数驱动模式使用。
 
 分片口径：
-    shard_01（baseline，无资源竞争）20 题；
-    shard_02~13（cpu/gpu/bandwidth × 20/40/60/80，共 12 档）各 10 题；
-    合计 20 + 12*10 = 140 题。
+    13 份分片（shard_01=baseline 无资源竞争；shard_02~13=cpu/gpu/bandwidth × 20/40/60/80），
+    每档 15 题，合计 13*15 = 195 题。
 
 硬约束：每个分片都必须包含全部 6 个数据集（每集 >= 1 题），保证单档内各评测集题目交错，
 避免某一档题目来源单一导致指标不可比。
@@ -14,11 +13,11 @@
     每行 {"dataset_id": "...", "record_index": N}，与 bench_accuracy_concurrency 的
     --manifest 输入格式一致。
 
-可复现性：输入清单由 sample_140.py 以 seed=42 确定性生成；本脚本的分片分配也是确定性
+可复现性：输入清单由 sample_195.py 以 seed=42 确定性生成；本脚本的分片分配也是确定性
 （贪心轮换，不依赖随机数），同一输入清单输出完全一致。
 
 用法：
-    python tools/make_stress_shards.py --manifest results/sample_140_seed42.jsonl \
+    python tools/make_stress_shards.py --manifest results/sample_195_seed42.jsonl \
         --out-dir results/stress_shards
 """
 from __future__ import annotations
@@ -33,8 +32,8 @@ ROOT = Path(__file__).resolve().parent.parent
 
 DS_ORDER = ["gpqa", "mmlupro", "math500", "arcc", "gsm8k", "mmlu"]
 
-# 13 档分片题数：baseline 20，其余 12 档各 10
-SHARD_SIZES: List[int] = [20] + [10] * 12
+# 13 档分片题数：每档（含 baseline）15 题
+SHARD_SIZES: List[int] = [15] * 13
 
 
 def load_manifest(path: Path) -> "OrderedDict[str, List[int]]":
@@ -151,14 +150,14 @@ def write_shards(groups: "OrderedDict[str, List[int]]", M: List[List[int]],
 def main(argv: List[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="make_stress_shards",
-        description="把 140 题清单切成 13 份分片（baseline 20 + 12×10，每份覆盖 6 数据集）")
-    parser.add_argument("--manifest", default="results/sample_140_seed42.jsonl")
+        description="把 195 题清单切成 13 份分片（每档 15 题，每份覆盖 6 数据集）")
+    parser.add_argument("--manifest", default="results/sample_195_seed42.jsonl")
     parser.add_argument("--out-dir", default="results/stress_shards")
     args = parser.parse_args(argv)
 
     manifest = ROOT / args.manifest
     if not manifest.exists():
-        raise SystemExit(f"清单不存在：{manifest}（先运行 python tools/sample_140.py）")
+        raise SystemExit(f"清单不存在：{manifest}（先运行 python tools/sample_195.py）")
     out_dir = ROOT / args.out_dir
 
     groups = load_manifest(manifest)

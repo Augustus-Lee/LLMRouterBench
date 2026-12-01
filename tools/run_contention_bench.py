@@ -151,9 +151,10 @@ def stressor_cmd(kind: str, tier: int, status_file: str, args: argparse.Namespac
             cmd += ["--extra-gib", str(tier)]
     elif kind == "gpu":
         if args.gpu_mat_iters_list is not None:
-            cmd += ["--gpu-duty", "1.0",
-                    "--gpu-mat-size", str(args.gpu_mat_size),
-                    "--gpu-mat-iters", str(tier)]
+            cmd += ["--gpu-mode", "compute",
+                    "--gpu-duty", "1.0",
+                    "--gpu-comp-mat-size", str(args.gpu_comp_mat_size),
+                    "--gpu-comp-iters", str(tier)]
         elif args.gpu_duty is not None:
             cmd += ["--gpu-duty", str(args.gpu_duty)]
     elif kind == "bandwidth":
@@ -327,8 +328,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--gpu-mat-iters-list", default=None,
                    help="GPU 档位改用「连续算力 mat_iters」列表（逗号分隔，如 2,8,32,128,512,2000），"
                         "用功耗单调控制；0 表示 baseline。覆盖 --tiers 对 gpu 的百分比语义")
-    p.add_argument("--gpu-mat-size", type=int, default=256,
-                   help="GPU 算力绑定内核矩阵边长")
+    p.add_argument("--gpu-comp-mat-size", type=int, default=256,
+                   help="GPU 算力绑定内核矩阵边长（--gpu-mat-iters-list 连续算力模式用）")
     p.add_argument("--dry-run", action="store_true",
                    help="只打印矩阵与命令，不执行")
     return p

@@ -113,8 +113,9 @@ def run_knob(duty: float, mat_iters: int, args: argparse.Namespace,
     """单档：起 stressor（给定 duty + mat_iters）→ 测窗口内读 powermetrics → 停。"""
     status_file = os.path.join(log_dir, f"{label}.jsonl")
     cmd = [args.python, STRESSOR, "--kind", "gpu", "--target", "0",
+           "--gpu-mode", "compute",
            "--gpu-duty", f"{duty:.3f}", "--duration", f"{args.seconds_per_duty + 3.0:.1f}",
-           "--gpu-mat-size", str(args.mat_size), "--gpu-mat-iters", str(mat_iters),
+           "--gpu-comp-mat-size", str(args.mat_size), "--gpu-comp-iters", str(mat_iters),
            "--status-file", status_file]
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,

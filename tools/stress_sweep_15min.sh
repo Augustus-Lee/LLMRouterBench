@@ -1,15 +1,15 @@
 #!/bin/bash
-# 资源抢占评测（题数驱动）：单维度 × 档位，每档跑固定分片（baseline 20 题，其余各 10 题），跑完自动切下一档。
+# 资源抢占评测（题数驱动）：单维度 × 档位，每档跑固定分片（baseline 与其他档各 15 题），跑完自动切下一档。
 #
-# 目的：把 140 题完整评测完，同时构造外部资源抢占，观察对各指标的影响。
-# 题目：140 题切成 13 份分片（baseline 20 + 12×10），每档一份，合计 140 题；
+# 目的：把 195 题完整评测完，同时构造外部资源抢占，观察对各指标的影响。
+# 题目：195 题切成 13 份分片（每档 15 题），每档一份，合计 195 题；
 #       每份分片都覆盖 6 个数据集（gpqa/mmlupro/math500/arcc/gsm8k/mmlu），保证单档题目来源不单一。
 #       分片由 tools/make_stress_shards.py 生成到 results/stress_shards/shard_01~13.jsonl（需同步到远端 $SHARD_DIR）。
 # 每档：起单维度 stressor → 起 monitor + bench(并发1，跑分片) → bench 跑完退出 → 停 stressor/monitor。
 #
 # 档位口径（共 13 档）：
-#   baseline（tier 0，shard_01，20 题）：不启动任何 stressor，记录无资源竞争时的正常表现，作为对照基线。
-#   cpu/gpu/bandwidth 用「整机百分比」档（shard_02~13，各 10 题）：20 40 60 80
+#   baseline（tier 0，shard_01，15 题）：不启动任何 stressor，记录无资源竞争时的正常表现，作为对照基线。
+#   cpu/bandwidth 用「整机百分比」档；gpu 用「混合内核（带宽+算力）duty%」档（shard_02~13，各 15 题）：20 40 60 80
 #   memory 用「额外分配 GiB」固定单档：5（模型已占 ~87%，固定挤压到 ~95%）
 set -u
 
@@ -74,7 +74,7 @@ run_dim() {
       --manifest "$shard" \
       --concurrency 1 \
       --mode stream \
-      --max-output-tokens 4096 \
+      --max-output-tokens 10000 \
       --temperature 0.0 \
       --top-p 1.0 \
       --seed 42 \
