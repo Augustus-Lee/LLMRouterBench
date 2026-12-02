@@ -163,6 +163,7 @@ python tools/monitor_machine.py \
 - `macmini`（3.13，synco）已纳入端侧评测；`macmini-m4-admin`（3.7）已由用户点名纳入候选评测，代码位于 `/Users/admin/AA`，Qwen3.8-27B 模型位于 `/Users/admin/Models/splash`。
 - `macmini-m4-admin` 全局 Git 配置 `http.proxy`/`https.proxy` 指向 `127.0.0.1:7890`，该代理当前不通；在该机克隆/拉取 GitHub 时使用临时禁用代理：`git -c http.proxy= -c https.proxy= clone/pull ...`（仅本次命令临时禁用，不改全局配置）。
 - `macmini-m4-admin` 未安装 `git-lfs`；`/Users/admin/AA` 已在仓库本地配置中关闭 LFS filter。六个常用评测数据集实体文件（`gpqa`/`mmlupro`/`math500`/`arcc`/`gsm8k`/`mmlu`）已从本地直接拷入 `data/`。
+- `macmini-m4-admin` 的评测环境为 `/Users/admin/AA/.venv-314`（Python 3.14.4；依赖清单取自 jiuwen `/Users/jiuwen/AA/.venv-314`，59 个包）。在该机跑 `bench_accuracy_concurrency.py` 时，Splash 服务的 served-model-name 是 `qwen3.8-27b`，脚本默认 `Qwen/Qwen3.8-27B`，需加 `--api-model qwen3.8-27b`。
 - `ollama serve`（约 PID 8375）只做请求调度，GPU 真正工作是它拉起的子进程 **`llama-server`**；统计 GPU 占用务必匹配 `llama-server`，匹配 `ollama` 会得到 0%。
 - 进程级 GPU 忙时占比可零依赖、无 sudo 直接读（`metalmeter` 库不存在，是幻觉；`darwin-perf` 存在但 jiuwen 上装不了，而其封装的就是这套 ioreg 数据）：`ioreg -a -l -w0` 中 `AGXAcceleratorG17X → IORegistryEntryChildren[] → AGXDeviceUserClient`，`IOUserClientCreator` 给出 `"pid N, name"`，`AppUsage[].accumulatedGPUTime`(ns) 为累计 GPU 时间；`gpu_util_pct = Δns / Δwall_s / 1e7`。系统级 `Device Utilization %`（`PerformanceStatistics`）与 powermetrics `GPU HW active residency` 同类（全机合集）。实测 512 token 对照：`llama-server` 全窗口 ~45%、decode ~97%；系统级 Device Utilization 峰值 ~94%。
 
