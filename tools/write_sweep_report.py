@@ -29,7 +29,7 @@ SERIES_COLOR = {"cpu": "#2563eb", "gpu": "#059669", "bandwidth": "#d97706", "mem
 
 METRICS = [
     ("ttft", "ttft_s", "首 token 时延 TTFT vs 档位", "TTFT (s)", lambda v: f"{v:.3f} s"),
-    ("decode_tps", "decode_tok_per_s", "解码吞吐 Decode vs 档位", "Decode (tok/s)", lambda v: f"{v:.1f} tok/s"),
+    ("decode_tps", "decode_tok_per_s", "解码吞吐 Decode 算术平均 vs 档位", "Decode 算术平均 (tok/s)", lambda v: f"{v:.1f} tok/s"),
     ("prefill_tps", "prefill_tok_per_s", "预填充吞吐 Prefill vs 档位", "Prefill (tok/s)", lambda v: f"{v:.1f} tok/s"),
     ("e2e", "e2e_s", "端到端时延 E2E vs 档位", "E2E (s)", lambda v: f"{v:.2f} s"),
 ]
@@ -248,6 +248,7 @@ def collect_unit(unit_dir: Path, meta: Dict[str, Any]) -> Optional[Dict[str, Any
                 pass
 
     overall: Dict[str, Any] = {"n": len(all_ok)}
+    # Decode deliberately uses the arithmetic mean of per-request decode_tok_per_s.
     for key, field, _t, _y, _fmt in METRICS:
         vals = [_metric_value(r, key, field) for r in all_ok]
         overall[key] = _mean([v for v in vals if _finite(v)])
@@ -465,7 +466,7 @@ def build_metrics_stats_section(fs: Dict[str, Any]) -> str:
 <h3>分类型与文本字段统计</h3>
 {cat_table}
 {omit_note}
-<div class="callout info"><b>口径说明：</b>prefill_tokens = prompt_tokens − cache_hit_tokens（缓存命中时扣减）；decode_tokens = completion_tokens；prefill_tps = prefill_tokens / prefill_s（已扣除 cache_hit_tokens），decode_tps 对应数据字段 <code>decode_tok_per_s</code>；client_e2e_s 对应 <code>e2e_s</code>；predicted_answer / gold_answer 对应 <code>prediction</code> / <code>ground_truth</code>。{extra}</div>
+<div class="callout info"><b>口径说明：</b>prefill_tokens = prompt_tokens − cache_hit_tokens（缓存命中时扣减）；decode_tokens = completion_tokens；prefill_tps = prefill_tokens / prefill_s（已扣除 cache_hit_tokens），decode_tps 是数据字段 <code>decode_tok_per_s</code> 的算术平均；client_e2e_s 对应 <code>e2e_s</code>；predicted_answer / gold_answer 对应 <code>prediction</code> / <code>ground_truth</code>。{extra}</div>
 </section>"""
 
 
@@ -878,7 +879,7 @@ def build_html(units: List[Dict[str, Any]], baseline: Optional[Dict[str, float]]
     )
 
     mt_head = (
-        "<tr><th>资源</th><th>档位</th><th>TTFT (s)</th><th>Decode (tok/s)</th>"
+        "<tr><th>资源</th><th>档位</th><th>TTFT (s)</th><th>Decode 算术平均 (tok/s)</th>"
         "<th>Prefill (tok/s)</th><th>E2E (s)</th><th>n</th></tr>"
     )
     mt_rows = []
@@ -925,7 +926,7 @@ def build_html(units: List[Dict[str, Any]], baseline: Optional[Dict[str, float]]
 
     mem_head = (
         "<tr><th>单元</th><th>内存已用 (GiB)</th><th>占比</th><th>Wired (GiB)</th>"
-        "<th>TTFT (s)</th><th>Decode (tok/s)</th><th>Prefill (tok/s)</th><th>E2E (s)</th></tr>"
+        "<th>TTFT (s)</th><th>Decode 算术平均 (tok/s)</th><th>Prefill (tok/s)</th><th>E2E (s)</th></tr>"
     )
     mem_rows = []
     if baseline:
