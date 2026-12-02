@@ -43,7 +43,7 @@ class TestBuildQueriesFromManifest(unittest.TestCase):
             "mmlu": [{"prompt": "m0", "answer": "C"}],
         }
 
-    def test_sorted_and_mapped(self):
+    def test_preserves_manifest_order_and_maps_fields(self):
         manifest = [
             {"dataset_id": "gpqa", "record_index": 1},
             {"dataset_id": "gpqa", "record_index": 0},
@@ -51,9 +51,9 @@ class TestBuildQueriesFromManifest(unittest.TestCase):
         ]
         qs = build_queries_from_manifest(manifest, self.items)
         self.assertEqual([(q["dataset_id"], q["record_index"]) for q in qs],
-                         [("gpqa", 0), ("gpqa", 1), ("mmlu", 0)])
-        self.assertEqual([q["prompt"] for q in qs], ["p0", "p1", "m0"])
-        self.assertEqual([q["ground_truth"] for q in qs], ["A", "B", "C"])
+                         [("gpqa", 1), ("gpqa", 0), ("mmlu", 0)])
+        self.assertEqual([q["prompt"] for q in qs], ["p1", "p0", "m0"])
+        self.assertEqual([q["ground_truth"] for q in qs], ["B", "A", "C"])
 
     def test_invalid_index_skipped(self):
         manifest = [

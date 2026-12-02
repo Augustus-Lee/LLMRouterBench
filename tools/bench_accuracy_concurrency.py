@@ -29,6 +29,7 @@ import json
 import os
 import re
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -181,7 +182,8 @@ def build_queries_from_manifest(manifest: Iterable[Dict[str, Any]],
                                 ) -> List[Dict[str, Any]]:
     """按抽样清单构造 query：用 (dataset_id, record_index) 精确取题。
 
-    越界索引、未知数据集、空 prompt 跳过；输出按 (DS_ORDER, record_index) 排序。
+    越界索引、未知数据集、空 prompt 跳过；输出保持 manifest 原始顺序，
+    支持跨数据集打散交错。
     """
     queries: List[Dict[str, Any]] = []
     for entry in manifest:
@@ -289,6 +291,7 @@ def make_request_record(query: Dict[str, Any], raw: Dict[str, Any],
         "prefill_s": raw.get("prefill_s"),
         "decode_s": raw.get("decode_s"),
         "server_wall_s": raw.get("server_wall_s"),
+        "cache_salt": raw.get("cache_salt"),
         "request_start_time": raw.get("request_start_time"),
         "first_token_time": raw.get("first_token_time"),
         "response_end_time": raw.get("response_end_time"),
@@ -484,6 +487,15 @@ def _score(evaluator: Any, query: Dict[str, Any], output_text: Optional[str]):
     return evaluator.evaluate({"answer": query["ground_truth"]}, output_text)
 
 
+def build_request_cache_salt(prefix: Optional[str], query: Dict[str, Any],
+                             mode: str, attempt: int) -> Optional[str]:
+    """生成 Splash 请求级唯一 cache_salt；未设置前缀时不发送该字段。"""
+    if not prefix:
+        return None
+    sample_id = f"{query['dataset_id']}:{query['record_index']}"
+    return f"{prefix}:{sample_id}:{mode}:attempt{attempt}:{uuid.uuid4().hex}"
+
+
 def run_one(client: OpenAICompatClient, query: Dict[str, Any], evaluator: Any,
             mode: str, args: argparse.Namespace) -> Dict[str, Any]:
     """单 query 带退避重试的请求 + 判分。"""
@@ -491,15 +503,17 @@ def run_one(client: OpenAICompatClient, query: Dict[str, Any], evaluator: Any,
     backoff_base = max(0.0, float(args.backoff_base_s))
     messages = [{"role": "user", "content": query["prompt"]}]
     for attempt in range(max_attempts):
+        cache_salt = build_request_cache_salt(args.cache_salt_prefix, query,
+                                              mode, attempt)
         try:
             if mode == "stream":
                 raw = client.chat_stream(messages=messages, max_tokens=args.max_output_tokens,
                                          temperature=args.temperature, top_p=args.top_p,
-                                         seed=args.seed)
+                                         seed=args.seed, cache_salt=cache_salt)
             else:
                 raw = client.chat_nonstream(messages=messages, max_tokens=args.max_output_tokens,
                                             temperature=args.temperature, top_p=args.top_p,
-                                            seed=args.seed)
+                                            seed=args.seed, cache_salt=cache_salt)
             eval_result = None
             if raw.get("success"):
                 try:
@@ -712,6 +726,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--top-p", type=float, default=1.0)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--cache-salt-prefix", default=None,
+                   help="启用 Splash 请求级唯一 cache_salt；每次请求自动追加唯一后缀")
     p.add_argument("--timeout", type=float, default=1800.0)
     p.add_argument("--cold-load-s", type=float, default=None,
                    help="冷加载秒数（服务进程启动 -> /ready，启动方测量后传入）")
@@ -903,6 +919,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "max_output_tokens": args.max_output_tokens,
         "temperature": args.temperature,
         "seed": args.seed,
+        "cache_salt_prefix": args.cache_salt_prefix,
         "cold_load_s": args.cold_load_s,
         "live_counters_file": live_counters_file,
         "workload_window_s": args.workload_window_s,

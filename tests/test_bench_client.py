@@ -19,6 +19,7 @@ class MockHandler(BaseHTTPRequestHandler):
     mode = "ok"          # ok | no_timings | error500
     chunk_delay = 0.05
     chunk_count = 5
+    received_payloads = []
 
     def log_message(self, *args):  # 静音
         pass
@@ -26,6 +27,7 @@ class MockHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(length) or b"{}")
+        type(self).received_payloads.append(body)
         if self.path.endswith("/chat/completions") is False:
             self.send_error(404)
             return
@@ -159,6 +161,21 @@ class TestStream(ClientTestBase):
         finally:
             MockHandler.mode = "ok"
             MockHandler.chunk_count = 5
+
+
+class TestCacheSalt(ClientTestBase):
+    def test_cache_salt_is_sent_for_stream_and_nonstream(self):
+        type(self).server  # 激活 setUpClass 语义，明确本测试依赖本地 mock。
+        MockHandler.received_payloads = []
+        client = OpenAICompatClient(host="127.0.0.1", port=self.port, model="mock")
+        try:
+            client.chat_nonstream(max_tokens=32, cache_salt="salt-nonstream")
+            client.chat_stream(max_tokens=32, cache_salt="salt-stream")
+        finally:
+            payloads = MockHandler.received_payloads
+            MockHandler.received_payloads = []
+        self.assertEqual(payloads[0]["cache_salt"], "salt-nonstream")
+        self.assertEqual(payloads[1]["cache_salt"], "salt-stream")
 
 
 if __name__ == "__main__":

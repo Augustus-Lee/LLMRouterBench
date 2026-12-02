@@ -8,6 +8,7 @@ from types import SimpleNamespace
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tools.bench_accuracy_concurrency import (  # noqa: E402
+    build_request_cache_salt,
     build_queries,
     compute_stage_summary,
     make_request_record,
@@ -67,7 +68,8 @@ class TestMakeRequestRecord(unittest.TestCase):
         raw = {"success": False, "content": None, "error": "connection"}
         r = make_request_record({"dataset_id": "gpqa", "record_index": 0,
                                  "prompt": "q", "ground_truth": "A"},
-                                raw, None, "nonstream", 0, 1)
+                                raw, None, mode="nonstream",
+                                model_name="test", attempt_index=0, retry_count=1)
         self.assertFalse(r["success"])
         self.assertIsNone(r["is_correct"])
         self.assertEqual(r["fail_reason"], "connection")
@@ -198,7 +200,7 @@ class TestParserDefaults(unittest.TestCase):
         p = build_parser()
         args = p.parse_args(["--engine", "splash-qwen36"])
         self.assertEqual(args.engine, "splash-qwen36")
-        self.assertEqual(args.concurrency, [1, 2, 4])
+        self.assertEqual(args.concurrency, [1, 2, 4, 8])
         self.assertEqual(args.mode, "nonstream")
         self.assertEqual(args.repeat, 1)
         self.assertEqual(args.limit_per_dataset, 0)
@@ -208,6 +210,33 @@ class TestParserDefaults(unittest.TestCase):
         self.assertIsNone(args.theoretical_tflops)
         self.assertIsNone(args.prefill_flops_per_token)
         self.assertIsNone(args.decode_bytes_per_token)
+
+    def test_cache_salt_prefix_is_off_by_default(self):
+        args = build_parser().parse_args(["--engine", "splash-qwen38"])
+        self.assertIsNone(args.cache_salt_prefix)
+
+    def test_cache_salt_prefix_flag(self):
+        args = build_parser().parse_args([
+            "--engine", "splash-qwen38", "--cache-salt-prefix", "run-a",
+        ])
+        self.assertEqual(args.cache_salt_prefix, "run-a")
+
+
+class TestRequestCacheSalt(unittest.TestCase):
+    def test_unique_per_request_with_shared_prefix(self):
+        query = {"dataset_id": "gpqa", "record_index": 7}
+        first = build_request_cache_salt("run-a", query, "stream", 0)
+        second = build_request_cache_salt("run-a", query, "stream", 0)
+        self.assertTrue(first.startswith("run-a:gpqa:7:stream:attempt0:"))
+        self.assertTrue(second.startswith("run-a:gpqa:7:stream:attempt0:"))
+        self.assertNotEqual(first, second)
+
+    def test_different_attempts_differ_before_random_suffix(self):
+        query = {"dataset_id": "mmlu", "record_index": 3}
+        first = build_request_cache_salt("run-a", query, "nonstream", 0)
+        second = build_request_cache_salt("run-a", query, "nonstream", 1)
+        self.assertIn(":attempt0:", first)
+        self.assertIn(":attempt1:", second)
 
 
 if __name__ == "__main__":

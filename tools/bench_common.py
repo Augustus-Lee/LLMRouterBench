@@ -486,7 +486,8 @@ class OpenAICompatClient:
 
     def chat_nonstream(self, messages: Optional[List[Dict[str, str]]] = None,
                        max_tokens: int = 256, temperature: float = 0.0,
-                       top_p: float = 1.0, seed: int = 42) -> Dict[str, Any]:
+                       top_p: float = 1.0, seed: int = 42,
+                       cache_salt: Optional[str] = None) -> Dict[str, Any]:
         payload = {
             "model": self.model,
             "messages": self._messages(messages),
@@ -496,6 +497,8 @@ class OpenAICompatClient:
             "seed": seed,
             "stream": False,
         }
+        if cache_salt:
+            payload["cache_salt"] = cache_salt
         request_start_time = _iso_now()
         started = time.perf_counter()
         data = self._post(payload)
@@ -550,6 +553,7 @@ class OpenAICompatClient:
             "decode_tok_per_s": decode_tps,
             "e2e_s": e2e_s,
             "timing_source": source,
+            "cache_salt": cache_salt,
             "finish_reason": finish_reason,
             "error": None,
             "success": True,
@@ -559,7 +563,8 @@ class OpenAICompatClient:
 
     def chat_stream(self, messages: Optional[List[Dict[str, str]]] = None,
                     max_tokens: int = 256, temperature: float = 0.0,
-                    top_p: float = 1.0, seed: int = 42) -> Dict[str, Any]:
+                    top_p: float = 1.0, seed: int = 42,
+                    cache_salt: Optional[str] = None) -> Dict[str, Any]:
         payload = {
             "model": self.model,
             "messages": self._messages(messages),
@@ -570,6 +575,8 @@ class OpenAICompatClient:
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        if cache_salt:
+            payload["cache_salt"] = cache_salt
         req = urllib.request.Request(
             self.url,
             data=json.dumps(payload).encode("utf-8"),
@@ -707,6 +714,7 @@ class OpenAICompatClient:
             "decode_tok_per_s": decode_tps,
             "e2e_s": e2e_s,
             "timing_source": timing_source,
+            "cache_salt": cache_salt,
             "finish_reason": finish_reason,
             "error": None,
             "success": True,
@@ -857,17 +865,18 @@ class SystemMonitor:
 
 def run_one_request(client: OpenAICompatClient, messages: List[Dict[str, str]],
                     max_tokens: int, temperature: float, top_p: float,
-                    seed: int, repeat_index: int, stream: bool) -> Dict[str, Any]:
+                    seed: int, repeat_index: int, stream: bool,
+                    cache_salt: Optional[str] = None) -> Dict[str, Any]:
     """单次请求封装：异常捕获为 error 记录，不中断整个矩阵。"""
     try:
         if stream:
             entry = client.chat_stream(messages=messages, max_tokens=max_tokens,
                                        temperature=temperature, top_p=top_p,
-                                       seed=seed)
+                                       seed=seed, cache_salt=cache_salt)
         else:
             entry = client.chat_nonstream(messages=messages, max_tokens=max_tokens,
                                           temperature=temperature, top_p=top_p,
-                                          seed=seed)
+                                          seed=seed, cache_salt=cache_salt)
         entry["repeat"] = repeat_index
         return entry
     except BenchRequestError as exc:
