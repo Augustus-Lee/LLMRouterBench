@@ -1,20 +1,21 @@
 # AGENTS.md — LLMRouterBench 跨会话记忆
 
 > 本文件是 Codex 在本仓库工作的长期上下文入口。新会话先读这里，再按需读 `README_zh.md` 和 `docs/`。
-> 最后核对：2026-11-26（Asia/Shanghai）。状态会变化，涉及远端机器、模型服务、未提交文件时先重新核实。
+> 最后核对：2026-12-02（Asia/Shanghai）。状态会变化，涉及远端机器、模型服务、未提交文件时先重新核实。
 
 ## 1. 用户与仓库约定
 
 - 用户主要使用中文；默认用中文沟通。
 - 所有需要保存到本地的文档默认使用 Markdown（`.md`），放在当前工作目录的合适位置（如 `docs/`）；用户指定其他格式时除外。
+- 报告类产物（评测总结、对比报告等）一般使用 HTML（`.html`），并沿用仓库现有 HTML 报告与图表样式；普通说明/笔记仍用 Markdown。
 - 不记录、回显或提交密码、私钥、API Key、token。配置里只使用环境变量名。
 - 本仓库路径：`/Users/augustus/Desktop/LLMBenchmark`
 - 上游项目：`https://github.com/meijamke/LLMRouterBench.git`（`upstream`）
 - 用户 fork：`https://github.com/Augustus-Lee/LLMRouterBench.git`（`origin`）
 - 当前分支：`main`，跟踪 `origin/main`
-- 本次核对时 HEAD：`6805b5d bench: 补齐端侧精品模型测试指标字段(P1)+CPU簇监控(P3)`
+- 本次核对时 HEAD：`cd2df48 bench: 资源竞争 sweep 改用固定 15 题配对`
 - 端侧大模型评测不固定单台机器，按任务在 `macmini-m5-jiuwen` / `macmini`(synco) 间切换，以用户本次点名决定。
-- 代码修改默认从最新 `origin/main` 开 `codex/` 前缀分支；不要直接向上游 `upstream` 推送。
+- 代码修改直接在 `main` 分支进行（单人开发，2026-12-02 起不再开 `codex/` 功能分支），推送到 `origin/main`；不要直接向上游 `upstream` 推送。
 - 提交前先看 `git status`：工作区可能已有用户未提交的文档，不能擅自删除、覆盖或混入无关提交。
 
 ## 2. 项目是什么
