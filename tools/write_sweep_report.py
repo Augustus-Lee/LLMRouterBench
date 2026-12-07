@@ -301,6 +301,9 @@ def compute_field_stats(root: Path) -> Dict[str, Any]:
     for unit in sorted(root.iterdir()):
         if not unit.is_dir():
             continue
+        parts = unit.name.split("_")
+        if len(parts) < 2 or parts[0] not in ("cpu", "gpu", "bandwidth", "memory", "baseline"):
+            continue
         for c in (1, 2, 3, 4):
             rows.extend(read_jsonl(unit / "bench" / f"stage_{c}_requests.jsonl"))
     total = len(rows)

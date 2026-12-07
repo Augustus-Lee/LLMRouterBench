@@ -136,6 +136,9 @@ run_dim() {
   done
 }
 
+# warmup：丢弃的预热档，仅用于把 SSD offload 的权重文件页缓存热起来；
+# write_sweep_report.py 会忽略 warmup_0 目录，正式窗口从 baseline_0 开始。
+run_dim warmup 0
 run_dim baseline 0          # 无资源竞争的正常表现（对照基线）
 run_dim cpu 20 40 60 80
 run_dim gpu 20 40 60 80
