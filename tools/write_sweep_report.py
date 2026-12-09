@@ -331,6 +331,7 @@ def collect_unit(unit_dir: Path, meta: Dict[str, Any]) -> Optional[Dict[str, Any
     stages: Dict[int, Dict[str, Any]] = {}
     all_ok: List[Dict[str, Any]] = []
     dataset_acc: Dict[str, Dict[str, int]] = {}
+    per_sample: Dict[str, Dict[str, Any]] = {}
     n_scored = n_correct = 0
 
     for c in (1, 2, 3, 4):
@@ -345,6 +346,15 @@ def collect_unit(unit_dir: Path, meta: Dict[str, Any]) -> Optional[Dict[str, Any
         metric["decode_s_mean"] = _mean([r.get("decode_s") for r in ok if _finite(r.get("decode_s"))])
         metric["prefill_s_mean"] = _mean([r.get("prefill_s") for r in ok if _finite(r.get("prefill_s"))])
         stages[c] = metric
+        for r in ok:
+            sid = str(r.get("sample_id") or "")
+            if not sid:
+                continue
+            slot = per_sample.setdefault(sid, {})
+            for key, field, _t, _y, _fmt in METRICS:
+                v = _metric_value(r, key, field)
+                if _finite(v):
+                    slot[key] = float(v)
         all_ok.extend(ok)
 
         st = unit_dir / "bench" / f"stage_{c}.json"
@@ -397,6 +407,7 @@ def collect_unit(unit_dir: Path, meta: Dict[str, Any]) -> Optional[Dict[str, Any
         "stages": stages,
         "output_tokens_per_s": output_tokens_per_s,
         "dataset_acc": dataset_acc,
+        "per_sample": per_sample,
         "monitor": _monitor_means(unit_dir / "monitor"),
         "stressor": _stressor_means(unit_dir),
     }
@@ -1045,6 +1056,22 @@ def build_html(units: List[Dict[str, Any]], baseline: Optional[Dict[str, float]]
                engine_label_override: Optional[str] = None) -> None:
     by_res = {r: sorted([u for u in units if u["resource"] == r], key=lambda u: u["tier"]) for r in RESOURCES}
 
+    baseline_unit = next((u for u in units if u["resource"] == "baseline"), None)
+
+    def _group_zero(res: str) -> Optional[Dict[str, Any]]:
+        """各组自己的 0 档（无压测参照）：CPU 组用 baseline_0；GPU / 带宽组用各自的 *_0，缺失时回退 baseline_0。"""
+        if res == "cpu":
+            return baseline_unit
+        z = next((u for u in by_res.get(res, []) if u.get("tier") == 0), None)
+        return z or baseline_unit
+
+    group_zero = {r: _group_zero(r) for r in ("cpu", "gpu", "bandwidth")}
+    common_tiers = sorted({u["tier"] for r in ("cpu", "gpu", "bandwidth")
+                           for u in by_res.get(r, []) if u.get("tier", 0) > 0})
+    zero_desc = "、".join(f"{RESOURCE_LABEL[r]}={group_zero[r]['name']}"
+                        for r in ("cpu", "gpu", "bandwidth") if group_zero.get(r))
+    has_group_zero = any(u.get("tier") == 0 and u["resource"] in ("gpu", "bandwidth") for u in units)
+
     total_q = sum(u["n_workload"] for u in units)
     total_scored = sum(u["n_scored"] for u in units)
     total_correct = sum(u["n_correct"] for u in units)
@@ -1196,13 +1223,15 @@ def build_html(units: List[Dict[str, Any]], baseline: Optional[Dict[str, float]]
     rel: Dict[str, Dict[str, float]] = {}
     for _r in ("cpu", "gpu", "bandwidth"):
         _hi = _tier_u(_r, 80)
-        if not _hi:
+        _z = group_zero.get(_r)
+        if not _hi or not _z:
             continue
         _slot: Dict[str, float] = {}
-        for _key, _base in (("decode_tps", base_dec), ("ttft", base_ttft)):
+        for _key in ("decode_tps", "ttft"):
             _v = _hi["overall"].get(_key)
-            if _finite(_v) and _finite(_base) and float(_base):
-                _slot[_key] = (float(_v) - float(_base)) / float(_base) * 100.0
+            _b = _z["overall"].get(_key)
+            if _finite(_v) and _finite(_b) and float(_b):
+                _slot[_key] = (float(_v) - float(_b)) / float(_b) * 100.0
         if _slot:
             rel[_r] = _slot
     _cands = {r: s["decode_tps"] for r, s in rel.items() if "decode_tps" in s}
@@ -1216,8 +1245,9 @@ def build_html(units: List[Dict[str, Any]], baseline: Optional[Dict[str, float]]
             f"{_mv(gpu20['overall'].get('decode_tps'), gpu80['overall'].get('decode_tps'), 1, 'tok/s')}",
             f"TTFT {_mv(gpu20['overall'].get('ttft'), gpu80['overall'].get('ttft'), 3, 's')}",
         ]
-        if _finite(base_dec):
-            _segs.append(f"baseline_0（无压测）decode 为 {_f(base_dec, 1)} tok/s")
+        _gz = group_zero.get("gpu")
+        if _gz and _finite(_gz["overall"].get("decode_tps")):
+            _segs.append(f"{_gz['name']}（本组无压测）decode 为 {_f(_gz['overall']['decode_tps'], 1)} tok/s")
         gpu_callout = f"<b>{_title}</b>" + "；".join(_segs) + "。"
         if powermetrics and _finite(powermetrics.get("gpu_residency_mean")):
             _pw = powermetrics.get("gpu_power_mw_mean")
@@ -1237,7 +1267,7 @@ def build_html(units: List[Dict[str, Any]], baseline: Optional[Dict[str, float]]
             f"{_mv(cpu20['overall'].get('decode_tps'), cpu80['overall'].get('decode_tps'), 1, 'tok/s')}，"
             f"TTFT {_mv(cpu20['overall'].get('ttft'), cpu80['overall'].get('ttft'), 3, 's')}")
     if bw20 and bw80:
-        _bw = [u["stressor"].get("bw_measured_gb_s") for u in by_res["bandwidth"]]
+        _bw = [u["stressor"].get("bw_measured_gb_s") for u in by_res["bandwidth"] if u.get("tier", 0) > 0]
         _bw_txt = "、".join(_f(v, 1) for v in _bw if _finite(v))
         _seg = (f"带宽目标档 20%→80% 时 decode "
                 f"{_mv(bw20['overall'].get('decode_tps'), bw80['overall'].get('decode_tps'), 1, 'tok/s')}，"
@@ -1258,7 +1288,7 @@ def build_html(units: List[Dict[str, Any]], baseline: Optional[Dict[str, float]]
         if _parts:
             _worst_txt = (f"；{RESOURCE_LABEL[worst]} 档 decode 劣化最大"
                           if worst and _cands.get(worst, 0) < 0 else "")
-            cmp_callout = ('<div class="callout"><b>80% 档相对 baseline_0 的变化：</b>'
+            cmp_callout = ('<div class="callout"><b>80% 档相对各组自身 0 档的变化：</b>'
                            + "；".join(_parts) + _worst_txt + "。</div>")
 
     e2e_callout = ""
@@ -1285,7 +1315,6 @@ def build_html(units: List[Dict[str, Any]], baseline: Optional[Dict[str, float]]
         f'<div class="card"><div class="card-num">{concurrency_label}</div><div class="card-label">并发</div></div>'
     )
 
-    tier_x = [f"{int(by_res['cpu'][i]['tier'])}%" for i in range(len(by_res["cpu"]))]
 
     ds_total: Dict[str, Dict[str, int]] = {}
     for u in units:
@@ -1371,19 +1400,15 @@ def build_html(units: List[Dict[str, Any]], baseline: Optional[Dict[str, float]]
         )
 
     metric_charts: List[str] = []
-    baseline_units = [x for x in units if x["resource"] == "baseline"]
-    if baseline_units:
-        metric_tier_x = ["0%"] + tier_x
-    else:
-        metric_tier_x = tier_x
+    metric_tier_x = ["0%"] + [f"{int(t)}%" for t in common_tiers]
     for key, field, title, ylab, vfmt in METRICS:
         if key == "e2e":
             continue
         series = []
         for r in ["cpu", "gpu", "bandwidth"]:
-            points = [u["overall"][key] for u in by_res[r]]
-            if baseline_units:
-                points = [baseline_units[0]["overall"][key]] + points
+            _z = group_zero.get(r)
+            _by_tier = {u["tier"]: u["overall"].get(key) for u in by_res.get(r, []) if u.get("tier", 0) > 0}
+            points = [(_z["overall"].get(key) if _z else None)] + [_by_tier.get(tt) for tt in common_tiers]
             series.append({
                 "name": RESOURCE_LABEL[r],
                 "color": SERIES_COLOR[r],
@@ -1393,13 +1418,13 @@ def build_html(units: List[Dict[str, Any]], baseline: Optional[Dict[str, float]]
 
     stress_callout = ""
     _sp = []
-    _cv = [u["stressor"].get("cpu_percent") for u in by_res["cpu"]]
+    _cv = [u["stressor"].get("cpu_percent") for u in by_res["cpu"] if u.get("tier", 0) > 0]
     if any(_finite(v) for v in _cv):
         _sp.append("CPU 档 stressor achieved CPU 均值约 " + "/".join(_f(v, 1) for v in _cv) + "%")
-    _gv = [u["stressor"].get("gpu_duty") for u in by_res["gpu"]]
+    _gv = [u["stressor"].get("gpu_duty") for u in by_res["gpu"] if u.get("tier", 0) > 0]
     if any(_finite(v) for v in _gv):
         _sp.append("GPU 档 duty 均值 " + "/".join(_f(v, 2) for v in _gv))
-    _bv = [u["stressor"].get("bw_measured_gb_s") for u in by_res["bandwidth"]]
+    _bv = [u["stressor"].get("bw_measured_gb_s") for u in by_res["bandwidth"] if u.get("tier", 0) > 0]
     if any(_finite(v) for v in _bv):
         _sp.append("带宽档实测均值约 " + "/".join(_f(v, 1) for v in _bv) + " GB/s")
     if _sp:
@@ -1407,25 +1432,129 @@ def build_html(units: List[Dict[str, Any]], baseline: Optional[Dict[str, float]]
                           + "。带宽档 duty 值不是目标档百分比，应以实测带宽解释。</div>")
 
     mt_head = (
-        "<tr><th>资源</th><th>档位</th><th>TTFT (s)</th><th>解码吞吐平均值 (tok/s)</th>"
-        "<th>Prefill (tok/s)</th><th>E2E (s)</th><th>n</th></tr>"
+        "<tr><th>单元</th><th>资源</th><th>档位</th><th>本组参照</th><th>TTFT (s)</th>"
+        "<th>解码吞吐平均值 (tok/s)</th><th>Prefill (tok/s)</th><th>E2E (s)</th><th>n</th></tr>"
     )
     mt_rows = []
-    for u in [x for x in units if x["resource"] == "baseline"]:
+    for u in units:
         o = u["overall"]
+        res = u["resource"]
+        if res == "baseline":
+            res_label, tier_label, ref = "基线", "0", "—（自身）"
+        else:
+            res_label = RESOURCE_LABEL.get(res, res)
+            tier_label = f"{u['tier']:g}%"
+            if u.get("tier", 0) == 0:
+                ref = "—（自身，本组 0 档）"
+            else:
+                _z = group_zero.get(res)
+                ref = _z["name"] if _z else "—"
         mt_rows.append(
-            f"<tr><td>基线（无压测）</td><td><b>0</b></td>"
+            f"<tr><td>{u['name']}</td><td>{res_label}</td><td><b>{tier_label}</b></td><td>{ref}</td>"
             f"<td>{_f(o['ttft'])}</td><td>{_f(o['decode_tps'],1)}</td>"
             f"<td>{_f(o['prefill_tps'],1)}</td><td>{_f(o['e2e'])}</td><td>{o['n']}</td></tr>"
         )
-    for r in ["cpu", "gpu", "bandwidth"]:
-        for u in by_res[r]:
-            o = u["overall"]
-            mt_rows.append(
-                f"<tr><td>{RESOURCE_LABEL[r]}</td><td><b>{u['tier']:g}%</b></td>"
-                f"<td>{_f(o['ttft'])}</td><td>{_f(o['decode_tps'],1)}</td>"
-                f"<td>{_f(o['prefill_tps'],1)}</td><td>{_f(o['e2e'])}</td><td>{o['n']}</td></tr>"
+
+    # ---- 各组 0 档（无压测）漂移：0 档之间只有时间不同，差异即纯时间/缓存漂移
+    def _pct_txt(a: Any, b: Any) -> str:
+        if not (_finite(a) and _finite(b)) or not float(b):
+            return "—"
+        return f"{(float(a) - float(b)) / float(b) * 100:+.1f}%"
+
+    zero_units = [u for u in units if u["resource"] == "baseline" or u.get("tier", 0) == 0]
+    zero_units.sort(key=lambda u: (str(u.get("start") or ""), u["name"]))
+    drift_head = (
+        "<tr><th>单元</th><th>起止时间</th><th>wired 均值 (GiB)</th><th>TTFT (s)</th>"
+        "<th>解码吞吐 (tok/s)</th><th>Prefill (tok/s)</th>"
+        "<th>相对 baseline_0：TTFT</th><th>相对 baseline_0：解码</th></tr>"
+    )
+    drift_rows = []
+    for u in zero_units:
+        o = u["overall"]
+        m = u["monitor"]
+        if baseline_unit is not None and u is not baseline_unit:
+            d_ttft = _pct_txt(o.get("ttft"), baseline_unit["overall"].get("ttft"))
+            d_dec = _pct_txt(o.get("decode_tps"), baseline_unit["overall"].get("decode_tps"))
+        else:
+            d_ttft = d_dec = "—"
+        drift_rows.append(
+            f"<tr><td>{u['name']}</td><td>{u.get('start')}–{u.get('end')}</td>"
+            f"<td>{_f(m.get('wired_gib'),1)}</td><td>{_f(o.get('ttft'))}</td>"
+            f"<td>{_f(o.get('decode_tps'),1)}</td><td>{_f(o.get('prefill_tps'),1)}</td>"
+            f"<td>{d_ttft}</td><td>{d_dec}</td></tr>"
+        )
+
+    drift_callout = ""
+    if len(zero_units) >= 2 and baseline_unit is not None:
+        _bt = baseline_unit["overall"].get("ttft")
+        _bd = baseline_unit["overall"].get("decode_tps")
+        _dt = [abs((float(u["overall"]["ttft"]) - float(_bt)) / float(_bt) * 100)
+               for u in zero_units
+               if u is not baseline_unit and _finite(u["overall"].get("ttft")) and _finite(_bt) and float(_bt)]
+        _dd = [abs((float(u["overall"]["decode_tps"]) - float(_bd)) / float(_bd) * 100)
+               for u in zero_units
+               if u is not baseline_unit and _finite(u["overall"].get("decode_tps")) and _finite(_bd) and float(_bd)]
+        if _dt and _dd:
+            drift_callout = (
+                '<div class="callout info"><b>漂移读数：</b>'
+                f"各无压测档之间只有时间不同，差异即纯时间/缓存漂移：TTFT 最大偏差 {max(_dt):.1f}%、"
+                f"解码吞吐最大偏差 {max(_dd):.1f}%（相对 baseline_0）。因此各压力档应与<b>本组自己的 0 档</b>比较，"
+                "而不是与最早的 baseline_0 比较。</div>"
             )
+    elif baseline_unit is not None:
+        drift_callout = (
+            '<div class="callout warn"><b>漂移读数：</b>本轮只有 baseline_0 一个无压测档，无法直接量化时间/缓存漂移；'
+            "建议在 GPU / 带宽组前各加一个 0 档（gpu_0 / bandwidth_0）。</div>"
+        )
+
+    # ---- 同题配对比较：各压力档 vs 本组 0 档
+    def _paired(u: Dict[str, Any], z: Optional[Dict[str, Any]], key: str,
+                lower_better: bool) -> Optional[Dict[str, Any]]:
+        if not z:
+            return None
+        a = u.get("per_sample") or {}
+        b = z.get("per_sample") or {}
+        common = [s for s in a if s in b and _finite(a[s].get(key)) and _finite(b[s].get(key)) and float(b[s][key])]
+        if not common:
+            return None
+        ratios = [float(a[s][key]) / float(b[s][key]) for s in common]
+        faster = sum(1 for x in ratios if (x < 1 if lower_better else x > 1))
+        return {"n": len(common), "median": statistics.median(ratios),
+                "mean": statistics.mean(ratios), "faster": faster}
+
+    paired_head = (
+        "<tr><th>单元</th><th>本组参照</th><th>配对题数</th>"
+        "<th>TTFT 比值中位</th><th>TTFT 更快题数</th>"
+        "<th>解码比值中位</th><th>解码更快题数</th>"
+        "<th>Prefill 比值中位</th></tr>"
+    )
+    paired_rows = []
+    for u in units:
+        if u["resource"] not in ("cpu", "gpu", "bandwidth") or u.get("tier", 0) <= 0:
+            continue
+        _z = group_zero.get(u["resource"])
+        if not _z:
+            continue
+        _t = _paired(u, _z, "ttft", True)
+        _d = _paired(u, _z, "decode_tps", False)
+        _p = _paired(u, _z, "prefill_tps", True)
+        if not _t and not _d:
+            continue
+        paired_rows.append(
+            f"<tr><td>{u['name']}</td><td>{_z['name']}</td>"
+            f"<td>{_t['n'] if _t else '—'}</td>"
+            f"<td>{_f(_t['median'],3) if _t else '—'}</td>"
+            f"<td>{_t['faster'] if _t else '—'}/{_t['n'] if _t else '—'}</td>"
+            f"<td>{_f(_d['median'],3) if _d else '—'}</td>"
+            f"<td>{_d['faster'] if _d else '—'}/{_d['n'] if _d else '—'}</td>"
+            f"<td>{_f(_p['median'],3) if _p else '—'}</td></tr>"
+        )
+    paired_note = (
+        '<p class="muted">比值 = 该档 ÷ 本组 0 档，<b>同题配对</b>（各档使用同一份 15 题、同一顺序）；'
+        "TTFT / Prefill 比值 &lt; 1 为更快，解码吞吐比值 &gt; 1 为更快。中位数比算术均值更抗单题离群。</p>"
+    )
+    zero_clause = ("；GPU / 带宽组前各设 0 档（gpu_0 / bandwidth_0，无压测）作为本组参照"
+                   if has_group_zero else "")
 
     x_max = 64.0
     x_ref = baseline["gib"] if baseline else None
@@ -1498,7 +1627,7 @@ def build_html(units: List[Dict[str, Any]], baseline: Optional[Dict[str, float]]
 <tr><td>目标模型 / 引擎</td><td>{model} / {engine_label}（{base_url}；api_model={api_model}{engine_note}）</td></tr>
 <tr><td>权重格式</td><td>{weight_line}</td></tr>
 <tr><td>评测模式</td><td>{mode} / max_output_tokens={max_output_tokens} / 并发 {concurrency_label} / temperature={temperature} / seed={seed}</td></tr>
-<tr><td>档位口径</td><td>baseline_0 为无压测对照；CPU 为整机 used% 目标档；GPU 为压测 duty 档；带宽为带宽压测档（目标 20/40/60/80，解释时以实测带宽为准）；本轮无 memory 压测档</td></tr>
+<tr><td>档位口径</td><td>baseline_0 为无压测对照；CPU 为整机 used% 目标档；GPU 为压测 duty 档；带宽为带宽压测档（目标 20/40/60/80，解释时以实测带宽为准）；本轮无 memory 压测档{zero_clause}</td></tr>
 <tr><td>机器</td><td>{machine_label}</td></tr>
 <tr><td>OS</td><td>{os_version}</td></tr>
 </table>
@@ -1511,7 +1640,7 @@ def build_html(units: List[Dict[str, Any]], baseline: Optional[Dict[str, float]]
 <tr><td>机器监控</td><td>{monitor_line}</td></tr>
 </table>
 </div>
-<div class="callout info"><b>数据口径：</b>档位维度——X 为目标档位百分比，同图三条折线 = CPU / GPU / 带宽，Y 为该档全部请求的平均值；内存观察维度——X 为机器内存已用 (GiB)，点为各档位实测；鼠标悬停数据点可查看具体数值。GPU / 带宽档位表示压测 duty 强度，不是实时利用率。</div>
+<div class="callout info"><b>数据口径：</b>档位维度——X 为目标档位百分比，同图三条折线 = CPU / GPU / 带宽，Y 为该档全部请求的平均值；内存观察维度——X 为机器内存已用 (GiB)，点为各档位实测；鼠标悬停数据点可查看具体数值。GPU / 带宽档位表示压测 duty 强度，不是实时利用率。各压力档以<b>本组自身 0 档</b>为参照做同题配对比较，不与最早的 baseline_0 混比。</div>
 </section>
 
 <section>
@@ -1527,11 +1656,20 @@ def build_html(units: List[Dict[str, Any]], baseline: Optional[Dict[str, float]]
 <section>
 <h2>三、模型侧指标 vs 档位（核心）</h2>
 <h3>3.1 档位维度（CPU / GPU / 带宽）</h3>
-<p class="muted">每个模型侧指标一张图：同图三条折线 = CPU / GPU / 带宽；X = 目标档位百分比；Y = 该档全部 {unit_n_label} 个请求（并发 {concurrency_label}）的平均值；鼠标悬停数据点显示具体数值。<b>0% 点为 baseline_0 无压测对照</b>，三条折线共用该点。Prefill 图已按 <code>prefill_tokens = prompt_tokens − cache_hit_tokens</code> 修正。{prefill_approx_note}</p>
+<p class="muted">每个模型侧指标一张图：同图三条折线 = CPU / GPU / 带宽；X = 目标档位百分比；Y = 该档全部 {unit_n_label} 个请求（并发 {concurrency_label}）的平均值；鼠标悬停数据点显示具体数值。<b>0% 点为各组自身的无压测档（{zero_desc}）</b>，三条折线不再共用同一点。Prefill 图已按 <code>prefill_tokens = prompt_tokens − cache_hit_tokens</code> 修正。{prefill_approx_note}</p>
 {''.join(f'<div>{c}</div>' for c in metric_charts)}
 {stress_callout}
 <h3>档位均值汇总表</h3>
 <div class="table-wrap"><table>{mt_head}{''.join(mt_rows)}</table></div>
+
+<h3>各组 0 档（无压测）漂移</h3>
+<p class="muted">0 档之间唯一的差别是时间，因此它们之间的差异就是纯时间/缓存漂移（引擎 offload 缓存逐步常驻等），与压力档位无关。</p>
+<div class="table-wrap"><table>{drift_head}{''.join(drift_rows)}</table></div>
+{drift_callout}
+
+<h3>各档相对本组 0 档的同题配对比较</h3>
+{paired_note}
+<div class="table-wrap"><table>{paired_head}{''.join(paired_rows)}</table></div>
 
 <h3>3.2 内存观察维度（机器内存已用 → 模型指标）</h3>
 <p class="muted">本轮没有 memory 压测档；下图保留为内存观察维度，以「机器内存已用 (GiB)」为 X 轴，点为各档位实测值（按资源着色）。由于监控从各档开始时才启动，下图使用评测开始时的内存水平作参考，不代表模型加载前基线。</p>
