@@ -24,10 +24,10 @@
 #   2) powermetrics 已由用户手动启动并 -o 指向 $PM_FILE（AI 不代启）。
 #   3) 固定题目清单（~/AA/results/stress_shards_fixed15/shard_01.jsonl，15 题）与带宽校准曲线已就位（机器级共享资产）。
 #
-# 题目口径：15 档均使用 shard_01 的固定 15 题，按档位构造资源竞争并做同题配对比较。
+# 题目口径：15 档（+1 个丢弃的 warmup 档）均使用 shard_01 的固定 15 题，按档位构造资源竞争并做同题配对比较。
 # 每档：起单维度 stressor → 起 monitor + bench(并发1，跑分片) → bench 跑完退出 → 停 stressor/monitor。
 #
-# 档位口径（共 15 档 = 13 档 + gpu_0 + bandwidth_0）：
+# 档位口径（正式 15 档 = 13 档 + gpu_0 + bandwidth_0；另有 1 个丢弃的 warmup_0 预热档）：
 #   baseline（tier 0，固定 15 题）：不启动任何 stressor，记录无资源竞争时的正常表现，作为对照基线。
 #   gpu_0 / bandwidth_0：各组自己的无压测参照档（tier 0 → run_dim 内不启 stressor）。
 #     用途：压力档与「同一时段」的无压测档做同题配对比较，扣掉引擎 offload 缓存随时间变热带来的漂移；
@@ -139,6 +139,9 @@ run_dim() {
   done
 }
 
+# warmup：丢弃的预热档，仅用于把 SSD offload 的权重文件页缓存热起来；
+# write_sweep_report.py 会忽略 warmup_0 目录，正式窗口从 baseline_0 开始。
+run_dim warmup 0
 run_dim baseline 0          # 无资源竞争的正常表现（对照基线，兼作 CPU 组前置参照）
 run_dim cpu 20 40 60 80
 run_dim gpu 0               # GPU 组前置无压测参照（不启 stressor）：gpu_20/40/60/80 与 gpu_0 同题配对比较
